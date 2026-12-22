@@ -36,7 +36,9 @@ Commands:
                        Switch the file list between working tree and branch changes.
   diff <path>          Select a file and wait for its native diff patch.
   open-file <path>     Open a file in Tern's default file block.
-  open-git [<repo>]    Open a Git repository in Tern's native Git block.
+  open-git [<repo>]    Open or focus the Git block linked to the TMR panel.
+  close-git [<repo>]   Close the TMR panel's linked Git block.
+  toggle-git [<repo>]  Open or close the TMR panel's linked Git block.
   update [<repo>|all|scope]
                        Update Git/SVN checkouts and show the report.
   rebase [<repo>|all|scope]
@@ -262,9 +264,11 @@ function buildRequest(positionals, options) {
       args.push(rest[0]);
       break;
     }
-    case "open-git": {
+    case "open-git":
+    case "close-git":
+    case "toggle-git": {
       if (rest.length > 1) {
-        throw new UsageError("open-git takes at most one repository");
+        throw new UsageError(`${cmd} takes at most one repository`);
       }
       if (rest.length === 1) {
         args.push(rest[0]);

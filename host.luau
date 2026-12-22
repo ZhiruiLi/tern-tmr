@@ -14,7 +14,7 @@ local BLOCK_KIND = "tern-tmr.tmr"
 local STATUS_WORKERS = 4
 local FOLDER_FILE_LIMIT = 2000
 local MAX_PREVIEW_BYTES = 2 * 1024 * 1024
-local GIT_URL_PREFIX = "tern-tmr://git?root="
+local GIT_URL_PREFIX = "tern-tmr://git?"
 
 -- pane id -> record:
 -- { pane, state, cx, alive, initialized, generation, scan_job, branch_job,
@@ -394,6 +394,13 @@ local function make_snapshot(state, with_patch)
 		end
 	end
 
+	local git_info = {
+		open = state.git_open == true,
+		pane = state.git_open and state.git_pane or nil,
+		root = state.git_open and (state.git_root or "") or "",
+		pending = state.git_pending == true,
+	}
+
 	return {
 		ok = true,
 		plugin = PLUGIN_ID,
@@ -421,6 +428,7 @@ local function make_snapshot(state, with_patch)
 		show_report = state.show_report == true,
 		report = report_info,
 		branch_picker = picker_info,
+		git = git_info,
 	}
 end
 
@@ -502,6 +510,7 @@ local start_scan
 local start_branch_load
 local ensure_branch_loaded
 local select_file_entry
+local sync_linked_git
 
 local function sidebar_items(state)
 	local items = {}
@@ -605,6 +614,7 @@ local function set_selected(rec, selection)
 	if state.file_scope == "branch" and state.mode ~= "files" then
 		ensure_branch_loaded(rec)
 	end
+	sync_linked_git(rec)
 	return true
 end
 
@@ -673,6 +683,7 @@ local function set_scope(rec, value)
 		state.diff = nil
 		rec.diff_seq = rec.diff_seq + 1
 	end
+	sync_linked_git(rec)
 	return true
 end
 
@@ -1757,8 +1768,111 @@ local function resolve_repo_by_target(state, target)
 	return repo
 end
 
-local function open_git_block(rec, target_repo)
+local function selected_git_repo(state)
+	local repo = find_selected_repo(state)
+	if repo and repo.kind == "git" and (repo.error == nil or repo.error == "") then
+		return repo
+	end
+	return nil
+end
+
+local function request_git(rec, action, root, focus, ev, pending)
 	local state = rec.state
+	rec.git_seq = (rec.git_seq or 0) + 1
+	local seq = rec.git_seq
+	local params = {
+		"action=" .. tostring(action),
+		"pane=" .. tostring(state.pane),
+		"req=" .. tostring(seq),
+	}
+	if type(root) == "string" and root ~= "" then
+		table.insert(params, "root=" .. tern.base64.encode(root, { url = true }))
+	end
+	if focus then
+		table.insert(params, "focus=1")
+	end
+	local uri = GIT_URL_PREFIX .. table.concat(params, "&")
+	if pending == nil then
+		pending = action == "toggle" or action == "open" or action == "close"
+	end
+	if ev then
+		table.insert(rec.git_waiters, { ev = ev, req = seq, action = action })
+	end
+	if pending then
+		state.git_pending = true
+		rec.git_pending_req = seq
+	end
+	local ok, err = pcall(function()
+		rec.cx:open(uri)
+	end)
+	if not ok then
+		if pending then
+			state.git_pending = false
+			rec.git_pending_req = nil
+		end
+		if ev then
+			for i = #rec.git_waiters, 1, -1 do
+				if rec.git_waiters[i].ev == ev then
+					table.remove(rec.git_waiters, i)
+				end
+			end
+		end
+		return false, "could not open Git block: " .. tostring(err)
+	end
+	request_render(rec)
+	return true, nil, seq
+end
+
+local function refresh_linked_git(rec)
+	local state = rec.state
+	if not state.git_open then
+		return false
+	end
+	return request_git(rec, "refresh", "", false, nil, false) == true
+end
+
+sync_linked_git = function(rec)
+	local state = rec.state
+	if not state.git_open then
+		return false
+	end
+	local repo = selected_git_repo(state)
+	if not repo then
+		return false
+	end
+	if util.path_key(repo.root) == util.path_key(state.git_root or "") then
+		return false
+	end
+	return request_git(rec, "sync", repo.root, false, nil, false) == true
+end
+
+local function toggle_git_block(rec)
+	local state = rec.state
+	if state.git_pending then
+		return false, "Git block is busy"
+	end
+	local repo = find_selected_repo(state)
+	if not repo then
+		return false, "Select a Git repository first."
+	end
+	if repo.kind ~= "git" then
+		return false, "Git block needs a Git checkout"
+	end
+	if repo.error and repo.error ~= "" then
+		return false, repo.error
+	end
+	local active = state.git_open == true and util.path_key(state.git_root or "") == util.path_key(repo.root)
+	if active then
+		return request_git(rec, "close", repo.root, false, nil, true)
+	end
+	return request_git(rec, "open", repo.root, false, nil, true)
+end
+
+local function open_git_block(rec, target_repo, ev)
+	local state = rec.state
+	if state.git_pending then
+		return false, "Git block is busy"
+	end
 	local repo, err = resolve_repo_by_target(state, target_repo)
 	if not repo then
 		return false, err
@@ -1766,14 +1880,10 @@ local function open_git_block(rec, target_repo)
 	if repo.kind ~= "git" then
 		return false, "repository is not a Git checkout: " .. repo.name
 	end
-	local uri = GIT_URL_PREFIX .. tern.base64.encode(repo.root, { url = true })
-	local ok, open_err = pcall(function()
-		rec.cx:open(uri)
-	end)
-	if not ok then
-		return false, "could not open Git block: " .. tostring(open_err)
+	if repo.error and repo.error ~= "" then
+		return false, repo.error
 	end
-	return true
+	return request_git(rec, "open", repo.root, true, ev, true)
 end
 
 -- Scan job orchestration ----------------------------------------------------
@@ -1826,6 +1936,11 @@ start_scan = function(rec)
 		end
 		if state.file_scope == "branch" and state.mode ~= "files" then
 			start_branch_load(rec)
+		end
+		local status_repo = selected_git_repo(state)
+		request_git(rec, "status", status_repo and status_repo.root or "", false, nil, false)
+		if not sync_linked_git(rec) then
+			refresh_linked_git(rec)
 		end
 		sync_blocks_kv()
 		resolve_waiters(rec)
@@ -2544,13 +2659,55 @@ local function dispatch(rec, cmd, args, ev)
 		snap.opened = path
 		return snap
 	elseif cmd == "open-git" then
-		local ok, err = open_git_block(rec, args[1] ~= nil and tostring(args[1]) or nil)
+		local ok, err = open_git_block(rec, args[1] ~= nil and tostring(args[1]) or nil, ev)
 		if not ok then
 			return { ok = false, error = err or "cannot open Git block" }
 		end
-		local snap = make_snapshot(state, false)
-		snap.opened_git = true
-		return snap
+		return nil
+	elseif cmd == "close-git" then
+		if state.git_pending then
+			return { ok = false, error = "Git block is busy" }
+		end
+		local root = ""
+		if args[1] ~= nil and tostring(args[1]) ~= "" then
+			local repo, err = resolve_repo_by_target(state, tostring(args[1]))
+			if not repo then
+				return { ok = false, error = err or "unknown repository" }
+			end
+			if repo.kind ~= "git" then
+				return { ok = false, error = "Git block needs a Git checkout" }
+			end
+			root = repo.root
+		else
+			local repo = selected_git_repo(state)
+			if repo then
+				root = repo.root
+			end
+		end
+		local ok, err = request_git(rec, "close", root, false, ev, true)
+		if not ok then
+			return { ok = false, error = err or "cannot close Git block" }
+		end
+		return nil
+	elseif cmd == "toggle-git" then
+		if state.git_pending then
+			return { ok = false, error = "Git block is busy" }
+		end
+		local repo, err = resolve_repo_by_target(state, args[1] ~= nil and tostring(args[1]) or nil)
+		if not repo then
+			return { ok = false, error = err or "no repository" }
+		end
+		if repo.kind ~= "git" then
+			return { ok = false, error = "Git block needs a Git checkout" }
+		end
+		if repo.error and repo.error ~= "" then
+			return { ok = false, error = repo.error }
+		end
+		local ok, start_err = request_git(rec, "toggle", repo.root, false, ev, true)
+		if not ok then
+			return { ok = false, error = start_err or "cannot toggle Git block" }
+		end
+		return nil
 	elseif cmd == "update" or cmd == "rebase" then
 		local started, start_err = start_operation(rec, cmd, args[1] ~= nil and tostring(args[1]) or nil, ev)
 		if not started then
@@ -2967,9 +3124,14 @@ local function build_repo_detail_card(state, repo, ui)
 	table.insert(children, ui.text({ ui.span("Select a file to view its diff. Click a file path to open it in Tern.", "muted") }))
 	local busy = state.scanning == true or state.operation_running == true
 	if repo.kind == "git" then
+		local git_active = state.git_open == true and util.path_key(state.git_root or "") == util.path_key(repo.root)
+		local git_label = git_active and "Close Git block" or "Git block"
 		table.insert(children, ui.row({
-			ui.button("Git block", {
+			ui.button(git_label, {
 				size = "sm",
+				on = git_active,
+				busy = state.git_pending == true,
+				disabled = state.git_pending == true,
 				actions = { click = "open-git" },
 			}),
 			ui.button("Branches...", {
@@ -3546,6 +3708,10 @@ tern.block.define("tmr", {
 			show_report = false,
 			branch_picker = nil,
 			operation_running = false,
+			git_open = false,
+			git_pane = nil,
+			git_root = "",
+			git_pending = false,
 		}
 		if saved then
 			if saved.scope == "all" or saved.scope == "current" then
@@ -3574,6 +3740,11 @@ tern.block.define("tmr", {
 			waiters = {},
 			diff_waiters = {},
 			op_waiters = {},
+			git_waiters = {},
+			git_seq = 0,
+			git_ack = 0,
+			git_pending_req = nil,
+			window_key = "",
 			last_switch_result = nil,
 			last_active = tern.now(),
 		}
@@ -3738,7 +3909,7 @@ tern.block.define("tmr", {
 			elseif ev.act == "file-scope" then
 				set_file_scope(rec, tostring(ev.value or ""))
 			elseif ev.act == "open-git" then
-				local ok, err = open_git_block(rec, nil)
+				local ok, err = toggle_git_block(rec)
 				if not ok then
 					pcall(function()
 						rec.cx:toast("warning", "TMR", tostring(err or "Select a Git repository first."))
@@ -3801,6 +3972,22 @@ tern.block.define("tmr", {
 	unmount = function(state, cx)
 		local rec = blocks[state.pane]
 		if rec then
+			local open_dir = tern.plugin.data .. "/cli/open"
+			pcall(tern.fs.mkdir, open_dir)
+			local id = "detach-" .. tostring(state.pane) .. "-" .. tostring(math.floor(tern.now()))
+			local payload = {
+				id = id,
+				op = "git-detach",
+				args = { tostring(state.pane) },
+				window = rec.window_key or "",
+			}
+			local ok_enc, text = pcall(tern.json.encode, payload)
+			if ok_enc then
+				local ok_write, write_err = pcall(tern.fs.write, open_dir .. "/" .. id .. ".json", text)
+				if not ok_write then
+					tern.log.warn("tern-tmr: could not write detach request: " .. tostring(write_err))
+				end
+			end
 			rec.alive = false
 			blocks[state.pane] = nil
 			local key = write_key(state)
@@ -3826,6 +4013,71 @@ tern.on("message", function(ev, cx)
 	end
 	if data.op == "ping" then
 		return { ok = true, plugin = PLUGIN_ID, version = VERSION }
+	end
+	if data.op == "git-state" then
+		local pane = tonumber(data.pane)
+		local rec = pane and blocks[pane] or nil
+		if not rec or not rec.alive then
+			return { ok = false, error = "no TMR block open" }
+		end
+		local state = rec.state
+		local req = tonumber(data.req) or 0
+		if req > 0 and req < (rec.git_ack or 0) then
+			return { ok = true }
+		end
+		if req > (rec.git_ack or 0) then
+			rec.git_ack = req
+		end
+		if type(data.window) == "string" then
+			rec.window_key = data.window
+		end
+		state.git_open = data.open == true
+		if state.git_open then
+			state.git_pane = tonumber(data.git_pane)
+			state.git_root = type(data.root) == "string" and data.root or ""
+		else
+			state.git_pane = nil
+			state.git_root = ""
+		end
+		if state.git_pending and (req == 0 or req >= (rec.git_pending_req or 0)) then
+			state.git_pending = false
+			rec.git_pending_req = nil
+		end
+		if #rec.git_waiters > 0 then
+			local remaining = {}
+			local snap = nil
+			for _, waiter in ipairs(rec.git_waiters) do
+				if waiter.req <= req then
+					snap = snap or make_snapshot(state, false)
+					local payload = snap
+					if waiter.action == "open" then
+						payload = {}
+						for k, v in pairs(snap) do
+							payload[k] = v
+						end
+						payload.opened_git = state.git_open == true
+					end
+					if waiter.action == "close" or waiter.action == "toggle" then
+						payload = {}
+						for k, v in pairs(snap) do
+							payload[k] = v
+						end
+						payload.closed_git = state.git_open ~= true
+					end
+					local ok, err = pcall(function()
+						waiter.ev:reply(payload)
+					end)
+					if not ok then
+						tern.log.warn("tern-tmr: git waiter reply failed: " .. tostring(err))
+					end
+				else
+					table.insert(remaining, waiter)
+				end
+			end
+			rec.git_waiters = remaining
+		end
+		request_render(rec)
+		return { ok = true }
 	end
 	if data.op ~= "command" then
 		return { ok = false, error = "unknown op: " .. tostring(data.op) }

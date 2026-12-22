@@ -5,7 +5,7 @@ Tern counterpart of the `tmr` mod in [herdr-tmr](https://github.com/ZhiruiLi/her
 focused on TMR itself: files are opened and diffs are shown with Tern's native
 features.
 
-## Status (M2 update / rebase / branches)
+## Status (M2 update / rebase / branches, linked Git block)
 
 - Tern block `tmr` (kind `tern-tmr.tmr`): finds the nearest `tmr.yml` upward
   from the launch directory and shows the repositories (TMR mode). Without a
@@ -25,8 +25,13 @@ features.
     ref) or its upstream, without fetching.
   - Selecting a file loads its patch into Tern's native diff node; clicking a
     file path opens it in Tern's default file block.
-  - **Git block** / `open-git`: opens the selected Git repository in Tern's
-    native Git block (graph, staged diffs, commit forms, etc.).
+  - **Git block** / `open-git` / `close-git` / `toggle-git`: links Tern's native
+    Git block to the TMR panel instead of opening independent panes. Clicking the
+    button reuses or focuses the linked block, switches to **Close Git block**
+    while it is open, and closes it on the next click. Selecting another
+    repository retargets the same Git pane in place; TMR refreshes and
+    update/rebase/branch operations refresh it, and closing the TMR block closes
+    it too. An existing Git block for the same repository in the tab is adopted.
 - Update, rebase and branch switching:
   - **Update** / **Update all** / **Update in scope**: Git fetch + fast-forward
     the current upstream, SVN update without externals, nested TMR checkout
@@ -42,7 +47,7 @@ features.
 - `tmr` CLI for scripted control through JSON request/response queues in the
   Tern plugin data directory.
 
-Planned: history handoff/polish and optional shell integration for the CLI.
+Planned: history handoff and polish.
 
 ## Install (development)
 
@@ -59,7 +64,7 @@ The CLI needs Node.js:
 
 ```sh
 tmr open [<dir>]          # open or focus the TMR panel beside the focused pane
-tmr state                 # JSON snapshot: repos, files, selection, diff, report
+tmr state                 # JSON snapshot: repos, files, selection, diff, report, git block
 tmr refresh               # re-read workspace + repository status
 tmr wait                  # wait for scans, branch loads or operations to finish
 tmr scope all|current     # repository scope (TMR mode)
@@ -68,7 +73,9 @@ tmr changes working|branch
                           # switch file list between working tree and branch changes
 tmr diff <path>           # select a file and return its native diff patch
 tmr open-file <path>      # open a file in Tern's default file block
-tmr open-git [<repo>]     # open a repository in Tern's native Git block
+tmr open-git [<repo>]     # open or focus the TMR panel's linked native Git block
+tmr close-git [<repo>]    # close the TMR panel's linked Git block
+tmr toggle-git [<repo>]   # open or close the linked Git block
 tmr update [<repo>|all|scope]
                           # update Git/SVN checkouts (no target = current scope)
 tmr rebase [<repo>|all|scope]
