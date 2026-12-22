@@ -9,12 +9,13 @@ local VERSION = "0.1.0"
 local BLOCK_KIND = "tern-tmr.tmr"
 
 local BRIDGE_DIR = tern.plugin.data .. "/cli"
-local REQUEST_DIR = BRIDGE_DIR .. "/requests"
+local REQUEST_DIR = BRIDGE_DIR .. "/open"
 local RESPONSE_DIR = BRIDGE_DIR .. "/responses"
 local POLL_MS = 120
 local MAX_PER_TICK = 8
 local MAX_REQUEST_BYTES = 64 * 1024
 local ID_PATTERN = "^[%w_%-]+$"
+local GIT_URL_PREFIX = "tern-tmr://git?root="
 
 pcall(tern.fs.mkdir, REQUEST_DIR)
 pcall(tern.fs.mkdir, RESPONSE_DIR)
@@ -199,39 +200,7 @@ local function process_request(cx, name, path)
 		return
 	end
 
-	local target = pick_tmr_pane(cx, type(request.pane) == "number" and request.pane or nil)
-	if not target then
-		write_response(id, { ok = false, error = "no TMR block open (run `tmr open` first)" })
-		return
-	end
-
-	local timeout_ms = type(request.timeout_ms) == "number" and request.timeout_ms or 30000
-	if timeout_ms < 1000 then
-		timeout_ms = 1000
-	end
-	if timeout_ms > 600000 then
-		timeout_ms = 600000
-	end
-	local payload = {
-		op = "command",
-		pane = target,
-		cmd = op,
-		args = args,
-	}
-	local send_ok, send_err = pcall(function()
-		cx.hosts:send(nil, payload, { timeout_ms = timeout_ms }):next(function(answer, err, _cx)
-			if err then
-				write_response(id, { ok = false, error = tostring(err) })
-			elseif type(answer) ~= "table" then
-				write_response(id, { ok = false, error = "invalid answer from TMR host" })
-			else
-				write_response(id, answer)
-			end
-		end)
-	end)
-	if not send_ok then
-		write_response(id, { ok = false, error = "could not reach TMR host: " .. tostring(send_err) })
-	end
+	write_response(id, { ok = false, error = "unsupported window request: " .. tostring(op) })
 end
 
 local function tick(cx)
@@ -277,6 +246,52 @@ tern.command({
 		end
 	end,
 })
+
+-- Open a repository in Tern's native Git block when the TMR host half asks for
+-- it through a tern-tmr://git?root=... link.
+tern.route.link(function(link, cx)
+	if type(link) ~= "table" or type(link.url) ~= "string" then
+		return nil
+	end
+	if not util.starts_with(link.url, GIT_URL_PREFIX) then
+		return nil
+	end
+	local encoded = string.sub(link.url, #GIT_URL_PREFIX + 1)
+	local ok, root = pcall(tern.base64.decode, encoded)
+	if not ok or type(root) ~= "string" or root == "" then
+		pcall(function()
+			cx:toast("error", "TMR", "Invalid Git block link")
+		end)
+		return { handled = true }
+	end
+	local started = pcall(function()
+		cx.git:repo(root):next(function(repo, err, cx2)
+			if err or not repo then
+				if cx2 then
+					pcall(function()
+						cx2:toast("error", "TMR", "Cannot open Git block: " .. tostring(err or "unknown error"))
+					end)
+				end
+				return
+			end
+			pcall(function()
+				cx2.git:open(repo, { how = "beside" }):next(function(_pane, open_err, cx3)
+					if open_err and cx3 then
+						pcall(function()
+							cx3:toast("error", "TMR", "Cannot open Git block: " .. tostring(open_err))
+						end)
+					end
+				end)
+			end)
+		end)
+	end)
+	if not started then
+		pcall(function()
+			cx:toast("error", "TMR", "Cannot open Git block")
+		end)
+	end
+	return { handled = true }
+end)
 
 tern.timer(POLL_MS, tick)
 

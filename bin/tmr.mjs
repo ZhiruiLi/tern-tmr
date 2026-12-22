@@ -6,6 +6,7 @@
 // a request/response queue in the plugin data directory.
 
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,11 +26,17 @@ Usage:
 Commands:
   open [<dir>]         Open (or focus) the TMR panel beside the focused pane.
                        Without a directory the CLI's current directory is used.
-  refresh              Rescan the current TMR workspace.
-  wait                 Wait until the current scan finishes.
+  refresh              Rescan the workspace and repository status.
+  wait                 Wait until the current scan/branch load finishes.
   state                Return the TMR panel state as JSON.
   scope all|current    Switch between all repositories and the current directory.
-  select <repo>        Select a repository by name, workspace path or 1-based index.
+  select <target>      Select all-changes, branch-changes, or a repository
+                       (by name, workspace path or 1-based index).
+  changes working|branch
+                       Switch the file list between working tree and branch changes.
+  diff <path>          Select a file and wait for its native diff patch.
+  open-file <path>     Open a file in Tern's default file block.
+  open-git [<repo>]    Open a Git repository in Tern's native Git block.
   ping                 Check that the tern-tmr window half is listening.
 
 Options:
@@ -61,12 +68,74 @@ function bridgeDirs() {
   const root = path.join(ternStateDir(), "plugin-data", PLUGIN_ID, "cli");
   return {
     requests: path.join(root, "requests"),
+    open: path.join(root, "open"),
     responses: path.join(root, "responses"),
   };
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let ternExeCache;
+function findTernExe() {
+  if (ternExeCache !== undefined) {
+    return ternExeCache;
+  }
+  const candidates = [];
+  if (process.env.TERN_EXE) {
+    candidates.push(process.env.TERN_EXE);
+  }
+  if (process.platform === "win32") {
+    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    candidates.push(
+      path.join(localApp, "Programs", "Tern", "tern.com"),
+      path.join(localApp, "Programs", "Tern", "tern.exe"),
+      path.join(localApp, "Microsoft", "WinGet", "Links", "tern.com"),
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Tern.app/Contents/MacOS/tern",
+      path.join(os.homedir(), ".local", "bin", "tern"),
+    );
+  } else {
+    candidates.push(path.join(os.homedir(), ".local", "bin", "tern"));
+  }
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      ternExeCache = candidate;
+      return ternExeCache;
+    }
+  }
+  ternExeCache = process.platform === "win32" ? "tern.com" : "tern";
+  return ternExeCache;
+}
+
+// Tern can pause window-half timers while the window is idle, so the open
+// queue's window poller may not run until the window redraws. `tern focus`
+// on the pane we came from (or the focused pane) causes a redraw without
+// changing focus.
+function wakeWindow(options) {
+  try {
+    const target = process.env.TERN_PANE && process.env.TERN_PANE !== ""
+      ? process.env.TERN_PANE
+      : "@focused";
+    const args = ["focus", target];
+    if (options && options.window !== undefined) {
+      args.push("--window", String(options.window));
+    }
+    const child = spawn(findTernExe(), args, {
+      stdio: "ignore",
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+    child.on("error", () => {});
+    if (process.platform !== "win32") {
+      child.unref();
+    }
+  } catch {
+    // Waking is only an optimization; the request may still be picked up.
+  }
 }
 
 function parseArgs(argv) {
@@ -160,9 +229,39 @@ function buildRequest(positionals, options) {
     }
     case "select": {
       if (rest.length !== 1) {
-        throw new UsageError("select expects one repository (name, workspace path or 1-based index)");
+        throw new UsageError("select expects one target (all-changes, branch-changes or a repository)");
       }
       args.push(rest[0]);
+      break;
+    }
+    case "changes": {
+      if (rest.length !== 1 || (rest[0] !== "working" && rest[0] !== "branch")) {
+        throw new UsageError("changes expects 'working' or 'branch'");
+      }
+      args.push(rest[0]);
+      break;
+    }
+    case "diff": {
+      if (rest.length !== 1) {
+        throw new UsageError("diff expects one file path");
+      }
+      args.push(rest[0]);
+      break;
+    }
+    case "open-file": {
+      if (rest.length !== 1) {
+        throw new UsageError("open-file expects one file path");
+      }
+      args.push(rest[0]);
+      break;
+    }
+    case "open-git": {
+      if (rest.length > 1) {
+        throw new UsageError("open-git takes at most one repository");
+      }
+      if (rest.length === 1) {
+        args.push(rest[0]);
+      }
       break;
     }
     default:
@@ -183,17 +282,23 @@ function buildRequest(positionals, options) {
   return request;
 }
 
-async function sendRequest(request, timeoutMs) {
+async function sendRequest(request, timeoutMs, options) {
   const dirs = bridgeDirs();
-  fs.mkdirSync(dirs.requests, { recursive: true });
+  const queueDir = request.op === "open" ? dirs.open : dirs.requests;
+  fs.mkdirSync(queueDir, { recursive: true });
   fs.mkdirSync(dirs.responses, { recursive: true });
 
   const id = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-  const requestPath = path.join(dirs.requests, `${id}.json`);
+  const requestPath = path.join(queueDir, `${id}.json`);
   const temporaryPath = `${requestPath}.tmp`;
   fs.writeFileSync(temporaryPath, JSON.stringify({ id, ...request }), "utf8");
   fs.renameSync(temporaryPath, requestPath);
 
+  const needsWake = request.op === "open";
+  if (needsWake) {
+    wakeWindow(options);
+  }
+  let nextWake = Date.now() + 400;
   const responsePath = path.join(dirs.responses, `${id}.json`);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -218,6 +323,10 @@ async function sendRequest(request, timeoutMs) {
         // Another process already cleaned it up.
       }
       return parsed;
+    }
+    if (needsWake && Date.now() >= nextWake) {
+      wakeWindow(options);
+      nextWake = Date.now() + 400;
     }
     await sleep(25);
   }
@@ -267,7 +376,7 @@ async function main() {
 
   const timeoutMs = parsed.options.timeout ?? DEFAULT_TIMEOUT_MS;
   try {
-    const response = await sendRequest(request, timeoutMs);
+    const response = await sendRequest(request, timeoutMs, parsed.options);
     process.stdout.write(`${JSON.stringify(response)}\n`);
     if (response && response.ok === false) {
       return 1;

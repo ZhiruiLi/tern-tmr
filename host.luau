@@ -1,15 +1,23 @@
 -- Host half of tern-tmr: defines the `tmr` block, discovers the TMR
--- workspace and serves commands from the window half and the `tmr` CLI.
+-- workspace, scans Git/SVN status and branch changes, renders status, file
+-- lists and native Tern diffs, and serves commands from the window half and
+-- the `tmr` CLI.
 
 local util = require("./lib/util")
 local manifest = require("./lib/manifest")
+local scan = require("./lib/scan")
 
 local PLUGIN_ID = "tern-tmr"
 local VERSION = "0.1.0"
 local BLOCK_KIND = "tern-tmr.tmr"
+local STATUS_WORKERS = 4
+local FOLDER_FILE_LIMIT = 2000
+local MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+local GIT_URL_PREFIX = "tern-tmr://git?root="
 
 -- pane id -> record:
--- { pane, state, cx, alive, initialized, generation, waiters }
+-- { pane, state, cx, alive, initialized, generation, scan_job, branch_job,
+--   diff_seq, waiters, diff_waiters }
 local blocks = {}
 
 local function mode_label(mode)
@@ -36,6 +44,71 @@ local function mode_tone(mode)
 	return "muted"
 end
 
+-- Process helpers -----------------------------------------------------------
+
+local function run_argv(argv, opts, cb)
+	local done = false
+	local function deliver(result)
+		if done then
+			return
+		end
+		done = true
+		local ok, err = pcall(cb, result or { status = -1, stdout = "", stderr = "no process result" })
+		if not ok then
+			tern.log.warn("tern-tmr: process callback failed: " .. tostring(err))
+		end
+	end
+	local ok, err = pcall(tern.process.run, argv, opts or {}, function(result)
+		deliver(result)
+	end)
+	if not ok then
+		deliver({ status = -1, stdout = "", stderr = tostring(err), timed_out = false })
+	end
+end
+
+local function git_argv(flags, extra)
+	local argv = { "git" }
+	for _, value in ipairs(flags) do
+		table.insert(argv, value)
+	end
+	for _, value in ipairs(extra or {}) do
+		table.insert(argv, value)
+	end
+	return argv
+end
+
+local function git_read(repo, args, timeout, cb)
+	run_argv(git_argv(scan.GIT_READ, args), { cwd = repo.root, timeout_ms = timeout or 20000 }, cb)
+end
+
+local function git_diff(repo, args, timeout, cb)
+	run_argv(git_argv(scan.GIT_DIFF, args), { cwd = repo.root, timeout_ms = timeout or 20000 }, cb)
+end
+
+local function svn_run(repo, args, timeout, cb)
+	local argv = { "svn" }
+	for _, value in ipairs(args) do
+		table.insert(argv, value)
+	end
+	run_argv(argv, { cwd = repo.root, timeout_ms = timeout or 20000 }, cb)
+end
+
+local function proc_error(result, fallback)
+	if result == nil then
+		return fallback or "command failed"
+	end
+	local stderr = util.trim(result.stderr or "")
+	if stderr ~= "" then
+		return stderr
+	end
+	if result.timed_out then
+		return "timed out"
+	end
+	return fallback or ("exited with status " .. tostring(result.status))
+end
+
+-- State helpers -------------------------------------------------------------
+
 local function find_repo(state, id)
 	for _, repo in ipairs(state.repos) do
 		if repo.id == id then
@@ -45,13 +118,142 @@ local function find_repo(state, id)
 	return nil
 end
 
-local function find_selected(state)
+local function find_selected_repo(state)
+	if state.selected == "all-changes" or state.selected == "branch-changes" then
+		return nil
+	end
 	return find_repo(state, state.selected)
 end
 
-local function make_snapshot(state)
+local function visible_repos(state)
+	if state.mode == "tmr" and state.scope == "current" then
+		local out = {}
+		for _, repo in ipairs(state.repos) do
+			if util.path_within(repo.root, state.workspace) then
+				table.insert(out, repo)
+			end
+		end
+		return out
+	end
+	return state.repos
+end
+
+local function scope_kv_key(state)
+	local root = state.workspace_root ~= "" and state.workspace_root or state.workspace
+	return "scope:" .. util.path_key(root)
+end
+
+local function parse_file_row_id(row_id)
+	if type(row_id) ~= "string" then
+		return nil, nil
+	end
+	local repo_id, path = string.match(row_id, "^file:([^|]+)|(.*)$")
+	return repo_id, path
+end
+
+local function displayed_entries(state)
+	local entries = {}
+	local visible = visible_repos(state)
+	local scope = state.file_scope
+	if state.selected == "all-changes" then
+		scope = "working"
+	elseif state.selected == "branch-changes" then
+		scope = "branch"
+	end
+
+	local function add_repo(repo)
+		local files = {}
+		if scope == "branch" then
+			if repo.kind == "git" and repo.branch and repo.branch.loaded and repo.branch.error == "" and repo.branch.point then
+				files = repo.branch.files or {}
+			end
+		else
+			files = repo.files or {}
+		end
+		for _, file in ipairs(files) do
+			table.insert(entries, {
+				row_id = "file:" .. repo.id .. "|" .. file.path,
+				repo = repo,
+				file = file,
+				scope = scope,
+			})
+		end
+	end
+
+	if state.selected == "all-changes" or state.selected == "branch-changes" then
+		for _, repo in ipairs(visible) do
+			add_repo(repo)
+		end
+	else
+		local repo = find_repo(state, state.selected)
+		if repo then
+			add_repo(repo)
+		end
+	end
+	return entries
+end
+
+local function file_snapshot(entry)
+	local file = entry.file
+	local repo = entry.repo
+	local label = scan.short_status(file, repo.kind)
+	return {
+		id = entry.row_id,
+		repo = repo.id,
+		repo_name = repo.name,
+		path = file.path,
+		code = file.code or "",
+		status = label,
+		status_detail = scan.status_detail(file, repo.kind),
+		untracked = file.untracked == true,
+		added = file.added,
+		removed = file.removed,
+		binary = file.binary == true,
+	}
+end
+
+local function diff_meta(diff, with_patch)
+	if not diff then
+		return nil
+	end
+	local out = {
+		loading = diff.loading == true,
+		repo_id = diff.repo_id or "",
+		repo_name = diff.repo_name or "",
+		path = diff.path or "",
+		scope = diff.scope or "",
+		error = diff.error or "",
+		note = diff.note or "",
+		binary = diff.binary == true,
+	}
+	if with_patch then
+		out.patch = diff.patch or ""
+	end
+	return out
+end
+
+local function make_snapshot(state, with_patch)
+	local visible = visible_repos(state)
 	local repos = {}
+	local visible_ids = {}
+	for _, repo in ipairs(visible) do
+		visible_ids[repo.id] = true
+	end
 	for _, repo in ipairs(state.repos) do
+		local branch_info = nil
+		if repo.branch then
+			branch_info = {
+				loaded = repo.branch.loaded == true,
+				loading = repo.branch.loading == true,
+				base = repo.branch.base or "",
+				point = repo.branch.point or "",
+				commits = repo.branch.commits or 0,
+				behind = repo.branch.behind or 0,
+				note = repo.branch.note or "",
+				error = repo.branch.error or "",
+				changed_count = repo.branch.files and #repo.branch.files or 0,
+			}
+		end
 		table.insert(repos, {
 			id = repo.id,
 			name = repo.name,
@@ -59,20 +261,39 @@ local function make_snapshot(state)
 			root = repo.root,
 			kind = repo.kind,
 			expected_branch = repo.expected_branch or "",
+			in_scope = visible_ids[repo.id] == true,
+			error = repo.error or "",
+			pending = repo.pending == true,
+			revision = repo.revision_display or "",
+			branch_name = repo.branch_name or "",
+			tracking = repo.tracking or "",
+			ahead = repo.ahead or 0,
+			behind = repo.behind or 0,
+			changed_count = repo.files and #repo.files or 0,
+			branch = branch_info,
 		})
 	end
-	local selected = find_selected(state)
-	local selected_info = nil
-	if selected then
-		selected_info = {
-			id = selected.id,
-			name = selected.name,
-			label = selected.label,
-			root = selected.root,
-			kind = selected.kind,
-			expected_branch = selected.expected_branch or "",
-		}
+
+	local files = {}
+	for _, entry in ipairs(displayed_entries(state)) do
+		table.insert(files, file_snapshot(entry))
 	end
+
+	local selected_repo = nil
+	if state.selected ~= "all-changes" and state.selected ~= "branch-changes" then
+		local repo = find_repo(state, state.selected)
+		if repo then
+			selected_repo = {
+				id = repo.id,
+				name = repo.name,
+				label = repo.label,
+				root = repo.root,
+				kind = repo.kind,
+				expected_branch = repo.expected_branch or "",
+			}
+		end
+	end
+
 	return {
 		ok = true,
 		plugin = PLUGIN_ID,
@@ -85,10 +306,17 @@ local function make_snapshot(state)
 		manifest_name = state.manifest_name,
 		scope = state.scope,
 		selected = state.selected,
-		selected_repo = selected_info,
-		busy = state.busy,
-		error = state.error,
+		selected_repo = selected_repo,
+		file_scope = state.file_scope,
+		focus = state.focus,
+		scanning = state.scanning == true,
+		branch_loading = state.branch_loading == true,
+		busy = state.scanning == true or state.branch_loading == true,
+		error = state.error or "",
 		repos = tern.json.array(repos),
+		files = tern.json.array(files),
+		file_selected = state.file_selected,
+		diff = diff_meta(state.diff, with_patch),
 	}
 end
 
@@ -108,20 +336,6 @@ local function sync_blocks_kv()
 	pcall(tern.kv.set, "tmr_blocks", count > 0 and map or nil)
 end
 
-local function resolve_waiters(rec)
-	local waiters = rec.waiters
-	rec.waiters = {}
-	local snap = make_snapshot(rec.state)
-	for _, ev in ipairs(waiters) do
-		local ok, err = pcall(function()
-			ev:reply(snap)
-		end)
-		if not ok then
-			tern.log.warn("tern-tmr: waiter reply failed: " .. tostring(err))
-		end
-	end
-end
-
 local function request_render(rec)
 	if rec.alive and rec.initialized and rec.cx then
 		local ok, err = pcall(function()
@@ -133,20 +347,1405 @@ local function request_render(rec)
 	end
 end
 
-local function scope_kv_key(state)
-	local root = state.workspace_root ~= "" and state.workspace_root or state.workspace
-	return "scope:" .. util.path_key(root)
+local function resolve_waiters(rec)
+	if rec.state.scanning or rec.state.branch_loading then
+		return
+	end
+	local waiters = rec.waiters
+	rec.waiters = {}
+	if #waiters == 0 then
+		return
+	end
+	local snap = make_snapshot(rec.state, false)
+	for _, ev in ipairs(waiters) do
+		local ok, err = pcall(function()
+			ev:reply(snap)
+		end)
+		if not ok then
+			tern.log.warn("tern-tmr: waiter reply failed: " .. tostring(err))
+		end
+	end
 end
 
-local function finish_discovery(rec, result)
+-- Forward declarations for mutually recursive helpers.
+local start_scan
+local start_branch_load
+local ensure_branch_loaded
+local select_file_entry
+
+local function sidebar_items(state)
+	local items = {}
+	if state.mode == "tmr" then
+		table.insert(items, { id = "all-changes" })
+		table.insert(items, { id = "branch-changes" })
+	end
+	for _, repo in ipairs(visible_repos(state)) do
+		table.insert(items, { id = repo.id })
+	end
+	return items
+end
+
+local function normalize_selection(rec)
+	local state = rec.state
+	local visible = visible_repos(state)
+	if state.selected == "all-changes" or state.selected == "branch-changes" then
+		if state.mode == "tmr" then
+			return
+		end
+	else
+		for _, repo in ipairs(visible) do
+			if repo.id == state.selected then
+				return
+			end
+		end
+	end
+	local chosen = nil
+	for _, repo in ipairs(visible) do
+		if #(repo.files or {}) > 0 then
+			chosen = repo.id
+			break
+		end
+	end
+	if not chosen and #visible > 0 then
+		chosen = visible[1].id
+	end
+	if chosen then
+		state.selected = chosen
+		if state.mode == "files" then
+			state.file_scope = "working"
+		end
+	elseif state.mode == "tmr" then
+		state.selected = state.file_scope == "branch" and "branch-changes" or "all-changes"
+	else
+		state.selected = ""
+	end
+end
+
+local function set_selected(rec, selection)
+	local state = rec.state
+	local target = selection
+	if state.mode == "tmr" and (selection == "all-changes" or selection == "branch-changes") then
+		-- summary row
+	else
+		local visible = visible_repos(state)
+		local matched = nil
+		for _, repo in ipairs(visible) do
+			if repo.id == selection then
+				matched = repo
+				break
+			end
+		end
+		if not matched then
+			for _, repo in ipairs(visible) do
+				if repo.name == selection or repo.label == selection then
+					matched = repo
+					break
+				end
+			end
+		end
+		if not matched then
+			local lowered = string.lower(selection)
+			for _, repo in ipairs(visible) do
+				if string.lower(repo.name) == lowered or string.lower(repo.label) == lowered then
+					matched = repo
+					break
+				end
+			end
+		end
+		if not matched then
+			local index = tonumber(selection)
+			if index and index >= 1 and index <= #visible and math.floor(index) == index then
+				matched = visible[index]
+			end
+		end
+		if not matched then
+			return false, "unknown selection: " .. tostring(selection)
+		end
+		target = matched.id
+	end
+	state.selected = target
+	if target == "all-changes" then
+		state.file_scope = "working"
+	elseif target == "branch-changes" then
+		state.file_scope = "branch"
+	end
+	state.file_selected = nil
+	state.diff = nil
+	rec.diff_seq = rec.diff_seq + 1
+	if state.file_scope == "branch" and state.mode ~= "files" then
+		ensure_branch_loaded(rec)
+	end
+	return true
+end
+
+local function set_file_scope(rec, scope)
+	local state = rec.state
+	if state.mode == "files" then
+		return false, "file scope is not available for plain folders"
+	end
+	if scope ~= "working" and scope ~= "branch" then
+		return false, "file scope must be 'working' or 'branch'"
+	end
+	if state.selected == "all-changes" or state.selected == "branch-changes" then
+		state.selected = scope == "branch" and "branch-changes" or "all-changes"
+	else
+		local repo = find_selected_repo(state)
+		if scope == "branch" and (not repo or repo.kind ~= "git") then
+			return false, "branch changes need a Git repository"
+		end
+	end
+	state.file_scope = scope
+	state.file_selected = nil
+	state.diff = nil
+	rec.diff_seq = rec.diff_seq + 1
+	if scope == "branch" then
+		ensure_branch_loaded(rec)
+	end
+	return true
+end
+
+local function set_scope(rec, value)
+	if value ~= "all" and value ~= "current" then
+		return false, "scope must be 'all' or 'current'"
+	end
+	local state = rec.state
+	if state.mode ~= "tmr" then
+		return false, "scope is only available for TMR workspaces"
+	end
+	if state.scope == value then
+		return true
+	end
+	state.scope = value
+	state.scope_explicit = true
+	local ok, err = pcall(tern.kv.set, scope_kv_key(state), value)
+	if not ok then
+		tern.log.warn("tern-tmr: could not persist scope: " .. tostring(err))
+	end
+	if rec.branch_job then
+		rec.branch_job = nil
+		state.branch_loading = false
+	end
+	local previous = state.selected
+	normalize_selection(rec)
+	if state.selected ~= previous then
+		state.file_selected = nil
+		state.diff = nil
+		rec.diff_seq = rec.diff_seq + 1
+	end
+	if state.file_scope == "branch" then
+		ensure_branch_loaded(rec)
+	end
+	if state.file_selected and not find_entry_by_row(state, state.file_selected) then
+		state.file_selected = nil
+		state.diff = nil
+		rec.diff_seq = rec.diff_seq + 1
+	end
+	return true
+end
+
+local function find_entry_by_row(state, row_id)
+	for _, entry in ipairs(displayed_entries(state)) do
+		if entry.row_id == row_id then
+			return entry
+		end
+	end
+	return nil
+end
+
+local function find_entry_by_path(state, target)
+	local normalized = util.to_slash(target or "")
+	if normalized == "" then
+		return nil
+	end
+	-- Search the current view first.
+	for _, entry in ipairs(displayed_entries(state)) do
+		if entry.file.path == normalized or util.path_key(util.join(entry.repo.root, entry.file.path)) == util.path_key(normalized) then
+			return entry, false
+		end
+	end
+	-- Any visible repository's working-tree files.
+	for _, repo in ipairs(visible_repos(state)) do
+		for _, file in ipairs(repo.files or {}) do
+			if file.path == normalized or util.path_key(util.join(repo.root, file.path)) == util.path_key(normalized) then
+				return {
+					row_id = "file:" .. repo.id .. "|" .. file.path,
+					repo = repo,
+					file = file,
+					scope = "working",
+				}, true
+			end
+		end
+	end
+	-- Loaded branch files.
+	for _, repo in ipairs(visible_repos(state)) do
+		if repo.branch and repo.branch.loaded then
+			for _, file in ipairs(repo.branch.files or {}) do
+				if file.path == normalized or util.path_key(util.join(repo.root, file.path)) == util.path_key(normalized) then
+					return {
+						row_id = "file:" .. repo.id .. "|" .. file.path,
+						repo = repo,
+						file = file,
+						scope = "branch",
+					}, true
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Status scanning -----------------------------------------------------------
+
+local function untracked_stats(repo, files, stats)
+	for _, file in ipairs(files) do
+		if file.untracked then
+			local abs = util.join(repo.root, util.to_slash(file.path))
+			local ok, text = pcall(tern.fs.read, abs, MAX_PREVIEW_BYTES)
+			if ok and type(text) == "string" then
+				if scan.is_binary_text(text) then
+					scan.add_stat(stats, file.path, "-", "-")
+				else
+					scan.add_stat(stats, file.path, tostring(scan.count_lines(text)), "0")
+				end
+			end
+		end
+	end
+end
+
+local function compute_git_line_stats(repo, files, cb)
+	local stats = {}
+	local has_staged, has_unstaged = false, false
+	for _, file in ipairs(files) do
+		if not file.untracked then
+			local code = file.code or ""
+			if string.sub(code, 1, 1) ~= "." then
+				has_staged = true
+			end
+			if string.sub(code, 2, 2) ~= "." then
+				has_unstaged = true
+			end
+		end
+	end
+
+	local pending = 0
+	local launching = true
+	local finished = false
+	local function maybe_done()
+		if launching or pending > 0 or finished then
+			return
+		end
+		finished = true
+		scan.prune_conflict_stats(files, stats)
+		untracked_stats(repo, files, stats)
+		cb(stats)
+	end
+	local function launch(extra)
+		pending = pending + 1
+		git_diff(repo, extra, 20000, function(result)
+			if result.status == 0 then
+				local ok, err = pcall(scan.parse_numstat, result.stdout or "", stats)
+				if not ok then
+					tern.log.warn("tern-tmr: bad numstat: " .. tostring(err))
+				end
+			end
+			pending = pending - 1
+			maybe_done()
+		end)
+	end
+	if has_staged then
+		launch({ "--no-renames", "--numstat", "-z", "--cached", "--" })
+	end
+	if has_unstaged then
+		launch({ "--no-renames", "--numstat", "-z", "--" })
+	end
+	launching = false
+	if pending == 0 then
+		maybe_done()
+	end
+end
+
+local function compute_svn_line_stats(repo, files, cb)
+	local stats = {}
+	local need = false
+	for _, file in ipairs(files) do
+		if not file.untracked and string.sub(file.code or "", 1, 1) ~= "." then
+			need = true
+			break
+		end
+	end
+	if not need then
+		untracked_stats(repo, files, stats)
+		return cb(stats)
+	end
+	svn_run(repo, {
+		"diff",
+		"--internal-diff",
+		"--ignore-properties",
+		"--extensions",
+		"-U0",
+		"--non-interactive",
+		"--",
+		".",
+	}, 60000, function(result)
+		if result.status == 0 then
+			local ok, parsed = pcall(scan.parse_svn_diff_stats, result.stdout or "")
+			if ok then
+				stats = parsed
+			end
+		end
+		untracked_stats(repo, files, stats)
+		cb(stats)
+	end)
+end
+
+local function clear_repo_status(repo, message)
+	repo.error = tostring(message)
+	repo.files = {}
+	repo.revision_display = ""
+	repo.branch_name = nil
+	repo.tracking = ""
+	repo.ahead = 0
+	repo.behind = 0
+	repo.pending = false
+	repo.branch = nil
+end
+
+local function scan_git_repo(rec, repo, job, on_done)
+	local function stale()
+		return (not rec.alive) or rec.scan_job ~= job
+	end
+	local function fail(message)
+		clear_repo_status(repo, message)
+		on_done()
+	end
+	git_read(repo, { "rev-parse", "--show-toplevel" }, 20000, function(result)
+		if stale() then
+			return
+		end
+		if result.status ~= 0 then
+			return fail(proc_error(result, "Cannot read Git repository."))
+		end
+		local top = util.normalize(util.trim(result.stdout or ""))
+		if util.path_key(top) ~= util.path_key(repo.root) then
+			return fail("This directory has no independent Git checkout")
+		end
+		git_read(repo, {
+			"status",
+			"--porcelain=v2",
+			"--branch",
+			"--no-renames",
+			"--untracked-files=all",
+			"-z",
+		}, 20000, function(status_result)
+			if stale() then
+				return
+			end
+			if status_result.status ~= 0 then
+				return fail(proc_error(status_result, "Cannot read Git status."))
+			end
+			local text = status_result.stdout or ""
+			if text ~= "" and string.sub(text, -1) ~= "\0" then
+				return fail("Incomplete Git status output")
+			end
+			local ok, parsed = pcall(scan.parse_git_status, text)
+			if not ok then
+				return fail(parsed)
+			end
+			repo.error = ""
+			repo.revision_display = parsed.revision or ""
+			repo.branch_name = parsed.branch_name
+			repo.tracking = parsed.tracking or ""
+			repo.ahead = parsed.ahead or 0
+			repo.behind = parsed.behind or 0
+			repo.files = parsed.files
+			repo.pending = false
+			compute_git_line_stats(repo, repo.files, function(stats)
+				if stale() then
+					return
+				end
+				scan.apply_stats(repo.files, stats)
+				on_done()
+			end)
+		end)
+	end)
+end
+
+local function scan_svn_repo(rec, repo, job, on_done)
+	local function stale()
+		return (not rec.alive) or rec.scan_job ~= job
+	end
+	local function fail(message)
+		clear_repo_status(repo, message)
+		on_done()
+	end
+	svn_run(repo, { "info", "--xml", "--non-interactive", "--", "." }, 20000, function(info)
+		if stale() then
+			return
+		end
+		if info.status ~= 0 then
+			return fail(proc_error(info, "Cannot read SVN info."))
+		end
+		local ok, parsed = pcall(scan.parse_svn_info, info.stdout or "")
+		if not ok then
+			return fail(parsed)
+		end
+		if parsed.revision == "" or util.path_key(parsed.wcroot) ~= util.path_key(repo.root) then
+			return fail("This directory has no independent SVN checkout")
+		end
+		svn_run(repo, {
+			"status",
+			"--xml",
+			"--ignore-externals",
+			"--non-interactive",
+			"--",
+			".",
+		}, 30000, function(status_result)
+			if stale() then
+				return
+			end
+			if status_result.status ~= 0 then
+				return fail(proc_error(status_result, "Cannot read SVN status."))
+			end
+			local parsed_ok, files = pcall(scan.parse_svn_status, status_result.stdout or "")
+			if not parsed_ok then
+				return fail(files)
+			end
+			repo.error = ""
+			repo.revision_display = "r" .. parsed.revision
+			repo.branch_name = nil
+			repo.tracking = ""
+			repo.ahead = 0
+			repo.behind = 0
+			repo.files = files
+			repo.pending = false
+			compute_svn_line_stats(repo, files, function(stats)
+				if stale() then
+					return
+				end
+				scan.apply_stats(files, stats)
+				on_done()
+			end)
+		end)
+	end)
+end
+
+local function scan_files_repo(rec, repo, job, on_done)
+	local function stale()
+		return (not rec.alive) or rec.scan_job ~= job
+	end
+	local function finish(result)
+		if stale() then
+			return
+		end
+		if result.status ~= 0 and (result.stdout or "") == "" then
+			clear_repo_status(repo, proc_error(result, "Cannot list the folder."))
+			return on_done()
+		end
+		local files = {}
+		for _, line in ipairs(util.lines(result.stdout or "")) do
+			local path = line
+			if util.starts_with(path, "./") then
+				path = string.sub(path, 3)
+			end
+			if path ~= "" then
+				table.insert(files, { path = util.to_slash(path), code = "", untracked = false })
+				if #files >= FOLDER_FILE_LIMIT then
+					break
+				end
+			end
+		end
+		repo.error = ""
+		repo.revision_display = ""
+		repo.branch_name = nil
+		repo.tracking = ""
+		repo.ahead = 0
+		repo.behind = 0
+		repo.files = files
+		repo.pending = false
+		on_done()
+	end
+
+	if tern.runtime.os == "windows" then
+		local script = [[
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$root = (Get-Item -LiteralPath '.').FullName.TrimEnd('\', '/')
+$stack = New-Object System.Collections.Stack
+$stack.Push($root)
+$count = 0
+while ($stack.Count -gt 0 -and $count -lt 2000) {
+  $folder = $stack.Pop()
+  foreach ($item in Get-ChildItem -LiteralPath $folder -Force) {
+    if ($item.Name -eq '.git') { continue }
+    if ([System.IO.Directory]::Exists($item.FullName)) { $stack.Push($item.FullName); continue }
+    $count++
+    [Console]::Out.WriteLine($item.FullName.Substring($root.Length + 1).Replace('\', '/'))
+    if ($count -ge 2000) { break }
+  }
+}
+]]
+		local utf16 = {}
+		for i = 1, #script do
+			local byte = string.byte(script, i)
+			table.insert(utf16, string.char(byte, 0))
+		end
+		local encoded = tern.base64.encode(table.concat(utf16))
+		run_argv({ "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded }, { cwd = repo.root, timeout_ms = 120000 }, finish)
+	else
+		run_argv({ "find", ".", "-type", "f", "-not", "-path", "./.git/*" }, { cwd = repo.root, timeout_ms = 120000 }, finish)
+	end
+end
+
+local function scan_repo(rec, repo, job, on_done)
+	if repo.kind == "git" then
+		scan_git_repo(rec, repo, job, on_done)
+	elseif repo.kind == "svn" then
+		scan_svn_repo(rec, repo, job, on_done)
+	elseif repo.kind == "files" then
+		scan_files_repo(rec, repo, job, on_done)
+	else
+		clear_repo_status(repo, "Unsupported repository type: " .. tostring(repo.kind))
+		on_done()
+	end
+end
+
+-- Branch change scanning ----------------------------------------------------
+
+local REF_FORMAT = "%(refname)%00%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)"
+
+local function split_nul_fields(line)
+	local out = {}
+	local pos = 1
+	while true do
+		local found = string.find(line, "\0", pos, true)
+		if not found then
+			table.insert(out, string.sub(line, pos))
+			break
+		end
+		table.insert(out, string.sub(line, pos, found - 1))
+		pos = found + 1
+		if pos > #line then
+			table.insert(out, "")
+			break
+		end
+	end
+	return out
+end
+
+local function load_branch_for_repo(rec, repo, job, done)
+	local function stale()
+		return (not rec.alive) or rec.branch_job ~= job
+	end
+	local finished = false
+	local function finish(result)
+		if finished then
+			return
+		end
+		finished = true
+		if stale() then
+			return
+		end
+		repo.branch = result
+		done()
+	end
+	local function fail(message)
+		finish({
+			loaded = true,
+			loading = false,
+			base = nil,
+			point = nil,
+			note = tostring(message),
+			error = tostring(message),
+			files = {},
+			commits = 0,
+			behind = 0,
+		})
+	end
+
+	local function load_files(start)
+		local files = {}
+		local stats = {}
+		local launching = true
+		local pending = 0
+		local parse_finished = false
+		local first_error = nil
+
+		local function maybe_finish()
+			if launching or pending > 0 or parse_finished then
+				return
+			end
+			parse_finished = true
+			if stale() then
+				return
+			end
+			if first_error then
+				return fail(first_error)
+			end
+			scan.prune_conflict_stats(files, stats)
+			scan.apply_stats(files, stats)
+			for _, file in ipairs(repo.files or {}) do
+				if file.untracked then
+					table.insert(files, {
+						path = file.path,
+						code = "??",
+						untracked = true,
+						added = file.added,
+						removed = file.removed,
+						binary = file.binary == true,
+					})
+				end
+			end
+			finish({
+				loaded = true,
+				loading = false,
+				base = start.base,
+				point = start.point,
+				behind = start.behind or 0,
+				commits = start.commits or 0,
+				note = "",
+				error = "",
+				files = files,
+			})
+		end
+
+		local function launch(args, on_stdout)
+			pending = pending + 1
+			git_diff(repo, args, 20000, function(result)
+				if stale() then
+					return
+				end
+				if result.status ~= 0 then
+					first_error = first_error or proc_error(result, "Cannot read branch changes.")
+				else
+					local ok, err = pcall(on_stdout, result.stdout or "")
+					if not ok then
+						first_error = first_error or tostring(err)
+					end
+				end
+				pending = pending - 1
+				maybe_finish()
+			end)
+		end
+
+		launch({ "--no-renames", "--name-status", "-z", start.point }, function(text)
+			if text ~= "" and string.sub(text, -1) ~= "\0" then
+				error("Incomplete Git diff output", 0)
+			end
+			local entries = {}
+			for _, record in ipairs(scan.split_nul(text)) do
+				if record ~= "" then
+					table.insert(entries, record)
+				end
+			end
+			local index = 1
+			while index < #entries do
+				table.insert(files, {
+					path = entries[index + 1],
+					code = entries[index],
+					untracked = false,
+				})
+				index = index + 2
+			end
+		end)
+		launch({ "--no-renames", "--numstat", "-z", start.point }, function(text)
+			if text ~= "" and string.sub(text, -1) ~= "\0" then
+				error("Incomplete Git diff output", 0)
+			end
+			scan.parse_numstat(text, stats)
+		end)
+
+		launching = false
+		if pending == 0 then
+			maybe_finish()
+		end
+	end
+
+	git_read(repo, { "symbolic-ref", "--quiet", "HEAD" }, 20000, function(head)
+		if stale() then
+			return
+		end
+		if head.status == 1 then
+			return finish({
+				loaded = true,
+				loading = false,
+				base = nil,
+				point = nil,
+				note = "Check out a branch to see what it changed.",
+				error = "",
+				files = {},
+				commits = 0,
+				behind = 0,
+			})
+		end
+		if head.status ~= 0 then
+			return fail(proc_error(head, "Cannot read the current Git branch."))
+		end
+		local branch = util.trim(head.stdout or "")
+		local expected = repo.expected_branch ~= "" and repo.expected_branch or nil
+		local ref_args = { "for-each-ref", "--format=" .. REF_FORMAT, branch }
+		if expected then
+			table.insert(ref_args, "refs/heads/" .. expected)
+		end
+		git_read(repo, ref_args, 20000, function(refs_result)
+			if stale() then
+				return
+			end
+			if refs_result.status ~= 0 then
+				return fail(proc_error(refs_result, "Cannot read Git refs."))
+			end
+			local fields = {}
+			for _, line in ipairs(util.lines(refs_result.stdout or "")) do
+				if line ~= "" then
+					local parts = split_nul_fields(line)
+					if parts[1] and parts[1] ~= "" then
+						fields[parts[1]] = parts
+					end
+				end
+			end
+			local current = fields[branch]
+			local configured = expected and fields["refs/heads/" .. expected] or nil
+			local candidates = {}
+			local seen = {}
+			local function add(candidate)
+				if candidate and candidate ~= "" and not seen[candidate] then
+					seen[candidate] = true
+					table.insert(candidates, candidate)
+				end
+			end
+			if expected then
+				if configured and configured[3] == "." and configured[4] and configured[4] ~= "" then
+					add(configured[4])
+				elseif configured and configured[5] and util.starts_with(configured[5], "refs/remotes/") then
+					add(configured[5])
+				else
+					local fallback = nil
+					if configured and configured[3] and configured[3] ~= "" then
+						fallback = configured[3]
+					end
+					if not fallback or fallback == "." then
+						if current and current[3] and current[3] ~= "." and current[3] ~= "" then
+							fallback = current[3]
+						end
+					end
+					if not fallback or fallback == "" or fallback == "." then
+						fallback = "origin"
+					end
+					add("refs/remotes/" .. fallback .. "/" .. expected)
+					if fallback ~= "origin" then
+						add("refs/remotes/origin/" .. expected)
+					end
+				end
+				if configured then
+					add("refs/heads/" .. expected)
+				end
+			elseif current then
+				if current[3] == "." and current[4] and current[4] ~= "" then
+					add(current[4])
+				elseif current[5] and util.starts_with(current[5], "refs/remotes/") then
+					add(current[5])
+				end
+			end
+
+			local function find_base(base)
+				git_read(repo, { "merge-base", "HEAD", base }, 20000, function(merge)
+					if stale() then
+						return
+					end
+					local label = scan.ref_label(base)
+					if merge.status ~= 0 then
+						return finish({
+							loaded = true,
+							loading = false,
+							base = label,
+							point = nil,
+							note = "No common history with " .. label .. ".",
+							error = "",
+							files = {},
+							commits = 0,
+							behind = 0,
+						})
+					end
+					local point = util.trim(merge.stdout or "")
+					git_read(repo, { "rev-list", "--left-right", "--count", base .. "...HEAD" }, 20000, function(counts)
+						if stale() then
+							return
+						end
+						local behind, commits = 0, 0
+						if counts.status == 0 then
+							local left, right = string.match(util.trim(counts.stdout or ""), "^(%d+)%s+(%d+)$")
+							behind = tonumber(left) or 0
+							commits = tonumber(right) or 0
+						end
+						load_files({
+							base = label,
+							point = point,
+							commits = commits,
+							behind = behind,
+						})
+					end)
+				end)
+			end
+
+			local candidate_index = 0
+			local function try_next()
+				if stale() then
+					return
+				end
+				candidate_index = candidate_index + 1
+				local candidate = candidates[candidate_index]
+				if not candidate then
+					local note
+					if expected then
+						note = "The configured branch " .. expected .. " is not in this checkout."
+					else
+						note = "This branch has no upstream to compare with."
+					end
+					return finish({
+						loaded = true,
+						loading = false,
+						base = nil,
+						point = nil,
+						note = note,
+						error = "",
+						files = {},
+						commits = 0,
+						behind = 0,
+					})
+				end
+				git_read(repo, { "rev-parse", "--verify", "--quiet", candidate .. "^{commit}" }, 20000, function(verify)
+					if stale() then
+						return
+					end
+					if verify.status == 0 then
+						find_base(candidate)
+					else
+						try_next()
+					end
+				end)
+			end
+			try_next()
+		end)
+	end)
+end
+
+start_branch_load = function(rec)
+	local state = rec.state
+	if state.mode == "files" or state.scanning then
+		return
+	end
+	local visible = visible_repos(state)
+	local job = { repos = {} }
+	rec.branch_job = job
+	local git_repos = {}
+	for _, repo in ipairs(visible) do
+		if repo.kind ~= "git" then
+			repo.branch = {
+				loaded = true,
+				loading = false,
+				files = {},
+				note = "Branch changes need a Git checkout.",
+				commits = 0,
+				behind = 0,
+			}
+		elseif repo.error ~= "" then
+			repo.branch = {
+				loaded = true,
+				loading = false,
+				files = {},
+				note = repo.error,
+				commits = 0,
+				behind = 0,
+			}
+		else
+			repo.branch = {
+				loaded = false,
+				loading = true,
+				files = {},
+				commits = 0,
+				behind = 0,
+				note = "",
+			}
+			table.insert(job.repos, repo)
+			table.insert(git_repos, repo)
+		end
+	end
+
+	if #git_repos == 0 then
+		rec.branch_job = nil
+		state.branch_loading = false
+		resolve_waiters(rec)
+		request_render(rec)
+		return
+	end
+
+	state.branch_loading = true
+	local index, active, done_count = 0, 0, 0
+	local finished = false
+	local function finish_job()
+		if finished then
+			return
+		end
+		finished = true
+		if not rec.alive or rec.branch_job ~= job then
+			return
+		end
+		rec.branch_job = nil
+		state.branch_loading = false
+		resolve_waiters(rec)
+		request_render(rec)
+	end
+	local launch_next
+	local function on_repo_done()
+		active = active - 1
+		done_count = done_count + 1
+		request_render(rec)
+		if done_count >= #git_repos then
+			finish_job()
+		else
+			launch_next()
+		end
+	end
+	launch_next = function()
+		if not rec.alive or rec.branch_job ~= job or finished then
+			return
+		end
+		if active >= STATUS_WORKERS or index >= #git_repos then
+			return
+		end
+		index = index + 1
+		local repo = git_repos[index]
+		active = active + 1
+		load_branch_for_repo(rec, repo, job, on_repo_done)
+	end
+	for _ = 1, math.min(STATUS_WORKERS, #git_repos) do
+		launch_next()
+	end
+end
+
+ensure_branch_loaded = function(rec)
+	local state = rec.state
+	if state.mode == "files" or state.file_scope ~= "branch" or state.scanning then
+		return
+	end
+	if rec.branch_job then
+		return
+	end
+	local missing = false
+	for _, repo in ipairs(visible_repos(state)) do
+		if repo.kind == "git" and repo.error == "" then
+			if not repo.branch or not repo.branch.loaded then
+				missing = true
+				break
+			end
+		end
+	end
+	if missing then
+		start_branch_load(rec)
+	end
+end
+
+-- Diff loading --------------------------------------------------------------
+
+local function untracked_patch(repo, file)
+	local abs = util.join(repo.root, util.to_slash(file.path))
+	local ok, text = pcall(tern.fs.read, abs, MAX_PREVIEW_BYTES)
+	if not ok or type(text) ~= "string" then
+		return nil, "No text preview for this file."
+	end
+	if scan.is_binary_text(text) then
+		return nil, "Binary file."
+	end
+	local patch, reason = scan.synthetic_patch(text)
+	if not patch then
+		if reason == "empty" then
+			return nil, "Empty file."
+		end
+		return nil, "No text preview for this file."
+	end
+	return patch, nil
+end
+
+local function compute_diff_for_entry(rec, entry, cb)
+	local repo = entry.repo
+	local file = entry.file
+	local scope = entry.scope
+
+	if repo.kind == "files" or file.untracked then
+		local patch, note = untracked_patch(repo, file)
+		cb({ patch = patch or "", note = note or "", error = "", binary = false })
+		return
+	end
+
+	if repo.kind == "git" then
+		if scope == "branch" and repo.branch and repo.branch.point then
+			git_diff(repo, { repo.branch.point, "--", file.path }, 30000, function(result)
+				if result.status ~= 0 then
+					cb({ patch = "", note = "", error = proc_error(result, "Cannot read diff."), binary = false })
+				else
+					cb({ patch = result.stdout or "", note = "", error = "", binary = false })
+				end
+			end)
+			return
+		end
+
+		local code = file.code or ""
+		local want_staged = string.sub(code, 1, 1) ~= "."
+		local want_unstaged = string.sub(code, 2, 2) ~= "."
+		if not want_staged and not want_unstaged then
+			cb({ patch = "", note = "No changes.", error = "", binary = false })
+			return
+		end
+		local sections = { "", "" }
+		local pending = 0
+		local launching = true
+		local finished = false
+		local first_error = nil
+		local function maybe_finish()
+			if launching or pending > 0 or finished then
+				return
+			end
+			finished = true
+			if first_error then
+				cb({ patch = "", note = "", error = first_error, binary = false })
+				return
+			end
+			local parts = {}
+			for _, section in ipairs(sections) do
+				if section ~= "" then
+					table.insert(parts, section)
+				end
+			end
+			local patch = table.concat(parts, "\n")
+			cb({ patch = patch, note = patch == "" and "No changes." or "", error = "", binary = false })
+		end
+		local function launch(index, extra)
+			pending = pending + 1
+			git_diff(repo, extra, 30000, function(result)
+				if result.status ~= 0 then
+					first_error = first_error or proc_error(result, "Cannot read diff.")
+				else
+					sections[index] = result.stdout or ""
+				end
+				pending = pending - 1
+				maybe_finish()
+			end)
+		end
+		if want_staged then
+			launch(1, { "--cached", "--", file.path })
+		end
+		if want_unstaged then
+			launch(2, { "--", file.path })
+		end
+		launching = false
+		if pending == 0 then
+			maybe_finish()
+		end
+		return
+	end
+
+	if repo.kind == "svn" then
+		local path = util.to_slash(file.path)
+		if string.find(path, "@", 1, true) then
+			path = path .. "@"
+		end
+		svn_run(repo, {
+			"diff",
+			"--internal-diff",
+			"--depth",
+			"empty",
+			"--non-interactive",
+			"--",
+			path,
+		}, 30000, function(result)
+			if result.status ~= 0 then
+				cb({ patch = "", note = "", error = proc_error(result, "Cannot read diff."), binary = false })
+			else
+				local patch = result.stdout or ""
+				cb({ patch = patch, note = patch == "" and "No changes." or "", error = "", binary = false })
+			end
+		end)
+		return
+	end
+
+	cb({ patch = "", note = "", error = "Unsupported repository type: " .. tostring(repo.kind), binary = false })
+end
+
+local function finish_diff(rec, seq, result)
+	if not rec.alive or rec.diff_seq ~= seq then
+		return
+	end
+	local state = rec.state
+	local meta = state.diff or {}
+	state.diff = {
+		loading = false,
+		repo_id = meta.repo_id or "",
+		repo_name = meta.repo_name or "",
+		path = meta.path or "",
+		scope = meta.scope or "",
+		error = result.error or "",
+		note = result.note or "",
+		binary = result.binary == true,
+		patch = result.patch or "",
+	}
+	local waiters = rec.diff_waiters
+	rec.diff_waiters = {}
+	if #waiters > 0 then
+		local snap = make_snapshot(state, true)
+		for _, waiter in ipairs(waiters) do
+			if waiter.seq == seq then
+				local ok, err = pcall(function()
+					waiter.ev:reply(snap)
+				end)
+				if not ok then
+					tern.log.warn("tern-tmr: diff waiter reply failed: " .. tostring(err))
+				end
+			else
+				table.insert(rec.diff_waiters, waiter)
+			end
+		end
+	end
+	request_render(rec)
+end
+
+select_file_entry = function(rec, entry, ev)
+	local state = rec.state
+	state.file_selected = entry.row_id
+	state.diff = {
+		loading = true,
+		repo_id = entry.repo.id,
+		repo_name = entry.repo.name,
+		path = entry.file.path,
+		scope = entry.scope,
+		error = "",
+		note = "",
+		binary = entry.file.binary == true,
+		patch = "",
+	}
+	rec.diff_seq = rec.diff_seq + 1
+	local seq = rec.diff_seq
+	if ev then
+		table.insert(rec.diff_waiters, { ev = ev, seq = seq })
+	end
+	request_render(rec)
+	if entry.file.binary then
+		finish_diff(rec, seq, { patch = "", note = "Binary file.", error = "", binary = true })
+		return true
+	end
+	local completed = false
+	compute_diff_for_entry(rec, entry, function(result)
+		if not rec.alive or rec.diff_seq ~= seq then
+			return
+		end
+		finish_diff(rec, seq, result)
+		completed = true
+	end)
+	return completed
+end
+
+local function resolve_diff_entry(rec, target)
+	local state = rec.state
+	local entry, needs_selection = find_entry_by_path(state, target)
+	if not entry then
+		return nil
+	end
+	if needs_selection or entry.scope ~= state.file_scope then
+		state.selected = entry.repo.id
+		state.file_scope = entry.scope
+		state.file_selected = nil
+		state.diff = nil
+		if entry.scope == "branch" and (not entry.repo.branch or not entry.repo.branch.loaded) then
+			ensure_branch_loaded(rec)
+		end
+	end
+	return entry
+end
+
+local function resolve_open_path(rec, target)
+	local state = rec.state
+	local normalized = util.to_slash(target or "")
+	if normalized == "" then
+		return nil, "missing file path"
+	end
+	if util.is_absolute(normalized) then
+		return util.normalize(normalized)
+	end
+	local selected_repo = find_selected_repo(state)
+	if selected_repo then
+		local candidate = util.join(selected_repo.root, normalized)
+		local exists = false
+		pcall(function()
+			exists = tern.fs.exists(candidate)
+		end)
+		if exists then
+			return candidate
+		end
+	end
+	local entry = find_entry_by_path(state, normalized)
+	if entry then
+		return util.join(entry.repo.root, entry.file.path)
+	end
+	local base = state.workspace_root ~= "" and state.workspace_root or state.workspace
+	if base ~= "" then
+		local candidate = util.join(base, normalized)
+		local exists = false
+		pcall(function()
+			exists = tern.fs.exists(candidate)
+		end)
+		if exists then
+			return candidate
+		end
+	end
+	return nil, "file not found: " .. tostring(target)
+end
+
+local function resolve_repo_by_target(state, target)
+	if target ~= nil and target ~= "" then
+		for _, repo in ipairs(state.repos) do
+			if repo.id == target or repo.label == target or repo.name == target or util.path_key(repo.root) == util.path_key(target) then
+				return repo
+			end
+		end
+		local lowered = string.lower(target)
+		for _, repo in ipairs(state.repos) do
+			if string.lower(repo.name) == lowered or string.lower(repo.label) == lowered then
+				return repo
+			end
+		end
+		local index = tonumber(target)
+		if index and index >= 1 and index <= #state.repos and math.floor(index) == index then
+			return state.repos[index]
+		end
+		return nil, "unknown repository: " .. tostring(target)
+	end
+	local repo = find_selected_repo(state)
+	if not repo then
+		return nil, "select a repository first"
+	end
+	return repo
+end
+
+local function open_git_block(rec, target_repo)
+	local state = rec.state
+	local repo, err = resolve_repo_by_target(state, target_repo)
+	if not repo then
+		return false, err
+	end
+	if repo.kind ~= "git" then
+		return false, "repository is not a Git checkout: " .. repo.name
+	end
+	local uri = GIT_URL_PREFIX .. tern.base64.encode(repo.root, { url = true })
+	local ok, open_err = pcall(function()
+		rec.cx:open(uri)
+	end)
+	if not ok then
+		return false, "could not open Git block: " .. tostring(open_err)
+	end
+	return true
+end
+
+-- Scan job orchestration ----------------------------------------------------
+
+start_scan = function(rec)
+	rec.generation = rec.generation + 1
+	local job = { generation = rec.generation }
+	rec.scan_job = job
+	rec.branch_job = nil
+	local state = rec.state
+	state.scanning = true
+	state.branch_loading = false
+	state.error = ""
+	for _, repo in ipairs(state.repos) do
+		repo.pending = true
+		repo.branch = nil
+	end
+
+	local repos = state.repos
+	if #repos == 0 then
+		state.scanning = false
+		normalize_selection(rec)
+		resolve_waiters(rec)
+		request_render(rec)
+		return
+	end
+
+	local index, active, done_count = 0, 0, 0
+	local finished = false
+	local function finish_job()
+		if finished then
+			return
+		end
+		finished = true
+		if not rec.alive or rec.scan_job ~= job then
+			return
+		end
+		rec.scan_job = nil
+		state.scanning = false
+		normalize_selection(rec)
+		if state.file_selected then
+			local entry = find_entry_by_row(state, state.file_selected)
+			if entry then
+				select_file_entry(rec, entry, nil)
+			else
+				state.file_selected = nil
+				state.diff = nil
+				rec.diff_seq = rec.diff_seq + 1
+			end
+		end
+		if state.file_scope == "branch" and state.mode ~= "files" then
+			start_branch_load(rec)
+		end
+		sync_blocks_kv()
+		resolve_waiters(rec)
+		request_render(rec)
+	end
+	local launch_next
+	local function on_repo_done()
+		active = active - 1
+		done_count = done_count + 1
+		request_render(rec)
+		if done_count >= #repos then
+			finish_job()
+		else
+			launch_next()
+		end
+	end
+	launch_next = function()
+		if not rec.alive or rec.scan_job ~= job or finished then
+			return
+		end
+		if active >= STATUS_WORKERS or index >= #repos then
+			return
+		end
+		index = index + 1
+		local repo = repos[index]
+		active = active + 1
+		scan_repo(rec, repo, job, on_repo_done)
+	end
+	for _ = 1, math.min(STATUS_WORKERS, #repos) do
+		launch_next()
+	end
+end
+
+-- Workspace discovery -------------------------------------------------------
+
+local function finish_workspace_discovery(rec, result)
 	local state = rec.state
 	state.mode = result.mode or "error"
 	state.workspace_root = result.workspace_root or state.workspace
 	state.manifest_path = result.manifest_path or ""
 	state.manifest_name = result.manifest_name or ""
 	state.repos = result.repos or {}
+	for _, repo in ipairs(state.repos) do
+		repo.error = repo.error or ""
+		repo.files = repo.files or {}
+		repo.pending = true
+		repo.revision_display = repo.revision_display or ""
+		repo.branch_name = repo.branch_name
+		repo.tracking = repo.tracking or ""
+		repo.ahead = repo.ahead or 0
+		repo.behind = repo.behind or 0
+	end
 	state.error = result.error or ""
-	state.busy = false
 
 	if not state.scope_explicit then
 		local ok, stored = pcall(tern.kv.get, scope_kv_key(state))
@@ -156,27 +1755,29 @@ local function finish_discovery(rec, result)
 		state.scope_explicit = true
 	end
 
-	if state.selected == "" or find_repo(state, state.selected) == nil then
-		if #state.repos > 0 then
-			state.selected = state.repos[1].id
-		else
-			state.selected = ""
-		end
+	if state.mode == "files" then
+		state.file_scope = "working"
 	end
-
 	sync_blocks_kv()
-	request_render(rec)
-	resolve_waiters(rec)
+	if state.mode == "error" then
+		state.scanning = false
+		state.branch_loading = false
+		resolve_waiters(rec)
+		request_render(rec)
+		return
+	end
+	start_scan(rec)
 end
 
 local function start_discovery(rec)
-	rec.generation = rec.generation + 1
-	local generation = rec.generation
+	rec.discovery_seq = (rec.discovery_seq or 0) + 1
+	local discovery_seq = rec.discovery_seq
 	local state = rec.state
-	state.busy = true
+	state.scanning = true
+	state.branch_loading = false
 	local start = state.workspace
 	if start == "" then
-		finish_discovery(rec, {
+		finish_workspace_discovery(rec, {
 			mode = "error",
 			workspace_root = "",
 			manifest_path = "",
@@ -190,7 +1791,7 @@ local function start_discovery(rec)
 	local found = manifest.find_manifest(start)
 	if found ~= nil then
 		if found.error then
-			finish_discovery(rec, {
+			finish_workspace_discovery(rec, {
 				mode = "error",
 				workspace_root = found.directory or start,
 				manifest_path = found.path or "",
@@ -199,7 +1800,7 @@ local function start_discovery(rec)
 				error = found.error,
 			})
 		else
-			finish_discovery(rec, {
+			finish_workspace_discovery(rec, {
 				mode = "tmr",
 				workspace_root = found.directory,
 				manifest_path = found.path,
@@ -211,16 +1812,15 @@ local function start_discovery(rec)
 		return
 	end
 
-	-- No tmr.yml: fall back to a single Git repository, or a plain folder.
-	local ok, err = pcall(tern.process.run, { "git", "rev-parse", "--show-toplevel" }, { cwd = start, timeout_ms = 15000 }, function(result)
-		if not rec.alive or rec.generation ~= generation then
+	run_argv({ "git", "--no-optional-locks", "rev-parse", "--show-toplevel" }, { cwd = start, timeout_ms = 15000 }, function(result)
+		if not rec.alive or rec.discovery_seq ~= discovery_seq then
 			return
 		end
-		if result and result.status == 0 then
+		if result.status == 0 then
 			local root = util.normalize(util.trim(result.stdout or ""))
 			if root ~= "" then
 				local name = util.basename(root)
-				finish_discovery(rec, {
+				finish_workspace_discovery(rec, {
 					mode = "git",
 					workspace_root = root,
 					manifest_path = "",
@@ -228,7 +1828,7 @@ local function start_discovery(rec)
 					repos = {
 						{
 							id = name,
-							label = ".",
+							label = name,
 							name = name,
 							root = root,
 							kind = "git",
@@ -241,104 +1841,42 @@ local function start_discovery(rec)
 				return
 			end
 		end
-		finish_discovery(rec, {
+		local name = util.basename(start)
+		finish_workspace_discovery(rec, {
 			mode = "files",
 			workspace_root = start,
 			manifest_path = "",
 			manifest_name = "",
-			repos = {},
+			repos = {
+				{
+					id = name,
+					label = name,
+					name = name,
+					root = start,
+					kind = "files",
+					expected_branch = "",
+					revision = "",
+				},
+			},
 			error = "",
 		})
 	end)
-	if not ok then
-		tern.log.warn("tern-tmr: git discovery failed: " .. tostring(err))
-		finish_discovery(rec, {
-			mode = "files",
-			workspace_root = start,
-			manifest_path = "",
-			manifest_name = "",
-			repos = {},
-			error = "",
-		})
-	end
 end
 
-local function select_repo(state, wanted)
-	if type(wanted) ~= "string" or wanted == "" then
-		return false, "missing repository"
-	end
-	for _, repo in ipairs(state.repos) do
-		if repo.id == wanted or repo.label == wanted or repo.name == wanted then
-			state.selected = repo.id
-			return true
-		end
-	end
-	local lowered = string.lower(wanted)
-	for _, repo in ipairs(state.repos) do
-		if string.lower(repo.name) == lowered or string.lower(repo.label) == lowered then
-			state.selected = repo.id
-			return true
-		end
-	end
-	local index = tonumber(wanted)
-	if index and index >= 1 and index <= #state.repos and math.floor(index) == index then
-		state.selected = state.repos[index].id
-		return true
-	end
-	return false, "unknown repository: " .. wanted
-end
-
-local function set_scope(rec, value)
-	if value ~= "all" and value ~= "current" then
-		return false, "scope must be 'all' or 'current'"
-	end
-	local state = rec.state
-	state.scope = value
-	state.scope_explicit = true
-	local ok, err = pcall(tern.kv.set, scope_kv_key(state), value)
-	if not ok then
-		tern.log.warn("tern-tmr: could not persist scope: " .. tostring(err))
-	end
-	return true
-end
-
-local function move_selection(rec, delta)
-	local state = rec.state
-	if #state.repos == 0 then
-		return false
-	end
-	local current = 0
-	for i, repo in ipairs(state.repos) do
-		if repo.id == state.selected then
-			current = i
-			break
-		end
-	end
-	local target = current
-	if target == 0 then
-		target = delta > 0 and 1 or #state.repos
-	else
-		target = math.max(1, math.min(#state.repos, target + delta))
-	end
-	if target == current then
-		return false
-	end
-	state.selected = state.repos[target].id
-	return true
-end
+-- Commands ------------------------------------------------------------------
 
 local function dispatch(rec, cmd, args, ev)
 	local state = rec.state
 	if cmd == "ping" then
 		return { ok = true, plugin = PLUGIN_ID, version = VERSION }
 	elseif cmd == "state" then
-		return make_snapshot(state)
+		return make_snapshot(state, false)
 	elseif cmd == "wait" then
-		if state.busy then
+		if state.scanning or state.branch_loading then
 			table.insert(rec.waiters, ev)
 			return nil
 		end
-		return make_snapshot(state)
+		return make_snapshot(state, false)
 	elseif cmd == "refresh" then
 		table.insert(rec.waiters, ev)
 		start_discovery(rec)
@@ -349,74 +1887,450 @@ local function dispatch(rec, cmd, args, ev)
 			return { ok = false, error = err }
 		end
 		request_render(rec)
-		return make_snapshot(state)
-	elseif cmd == "select" then
-		local ok, err = select_repo(state, tostring(args[1] or ""))
+		return make_snapshot(state, false)
+	elseif cmd == "changes" then
+		local ok, err = set_file_scope(rec, tostring(args[1] or ""))
 		if not ok then
 			return { ok = false, error = err }
 		end
 		request_render(rec)
-		return make_snapshot(state)
+		return make_snapshot(state, false)
+	elseif cmd == "select" then
+		local ok, err = set_selected(rec, tostring(args[1] or ""))
+		if not ok then
+			return { ok = false, error = err }
+		end
+		request_render(rec)
+		return make_snapshot(state, false)
+	elseif cmd == "diff" then
+		local entry = resolve_diff_entry(rec, tostring(args[1] or ""))
+		if not entry then
+			return { ok = false, error = "file not found: " .. tostring(args[1] or "") }
+		end
+		local sync_done = select_file_entry(rec, entry, nil)
+		if sync_done then
+			return make_snapshot(state, true)
+		end
+		table.insert(rec.diff_waiters, { ev = ev, seq = rec.diff_seq })
+		return nil
+	elseif cmd == "open-file" then
+		local path, err = resolve_open_path(rec, tostring(args[1] or ""))
+		if not path then
+			return { ok = false, error = err or "file not found" }
+		end
+		local ok, open_err = pcall(function()
+			rec.cx:open(path)
+		end)
+		if not ok then
+			return { ok = false, error = "could not open file: " .. tostring(open_err) }
+		end
+		local snap = make_snapshot(state, false)
+		snap.opened = path
+		return snap
+	elseif cmd == "open-git" then
+		local ok, err = open_git_block(rec, args[1] ~= nil and tostring(args[1]) or nil)
+		if not ok then
+			return { ok = false, error = err or "cannot open Git block" }
+		end
+		local snap = make_snapshot(state, false)
+		snap.opened_git = true
+		return snap
 	end
 	return { ok = false, error = "unknown command: " .. tostring(cmd) }
 end
 
-local function build_repo_table(state)
-	local ui = tern.ui
+-- View builders -------------------------------------------------------------
+
+local function build_sidebar(state, ui)
+	local visible = visible_repos(state)
 	local rows = {}
-	for _, repo in ipairs(state.repos) do
-		local branch = repo.expected_branch or ""
-		if branch == "" then
-			branch = repo.kind == "svn" and "svn" or "-"
+	if state.mode == "tmr" then
+		local working_total = 0
+		for _, repo in ipairs(visible) do
+			working_total = working_total + #(repo.files or {})
 		end
-		local tone = repo.kind == "svn" and "warning" or (repo.kind == "git" and "info" or "muted")
 		table.insert(rows, {
-			id = repo.id,
+			id = "all-changes",
 			cells = {
-				{ ui.span(repo.name, "strong") },
-				{ ui.span(repo.label, "muted") },
-				branch,
-				{ badge = { text = repo.kind, tone = tone } },
+				{ ui.span("All changes", "strong") },
+				tostring(working_total),
+			},
+		})
+
+		local branch_total = nil
+		local all_loaded = true
+		for _, repo in ipairs(visible) do
+			if repo.kind == "git" and repo.error == "" then
+				if not (repo.branch and repo.branch.loaded) then
+					all_loaded = false
+					break
+				end
+			end
+		end
+		if all_loaded then
+			branch_total = 0
+			for _, repo in ipairs(visible) do
+				if repo.kind == "git" and repo.error == "" and repo.branch and repo.branch.loaded then
+					branch_total = branch_total + #(repo.branch.files or {})
+				end
+			end
+		end
+		local branch_text
+		if branch_total ~= nil then
+			branch_text = tostring(branch_total)
+		elseif state.branch_loading then
+			branch_text = "..."
+		else
+			branch_text = "-"
+		end
+		table.insert(rows, {
+			id = "branch-changes",
+			cells = {
+				{ ui.span("Branch changes", "strong") },
+				{ ui.span(branch_text, "muted") },
 			},
 		})
 	end
-	local cols = {
-		{ id = "name", head = "Repository", grow = 1, truncate = "end" },
-		{ id = "path", head = "Path", grow = 1, priority = 1, truncate = "middle" },
-		{ id = "branch", head = "Branch", priority = 2, truncate = "end" },
-		{ id = "kind", head = "Type", priority = 3 },
-	}
-	return ui.table(cols, rows, {
+
+	for _, repo in ipairs(visible) do
+		local count_cell
+		if repo.error ~= "" then
+			count_cell = { text = "error", tone = "error" }
+		elseif repo.kind == "git" and state.file_scope == "branch" then
+			if repo.branch and repo.branch.loaded then
+				count_cell = tostring(#(repo.branch.files or {}))
+			else
+				count_cell = { ui.span("...", "muted") }
+			end
+		elseif state.mode ~= "files" and state.file_scope == "branch" and repo.kind ~= "git" then
+			count_cell = { ui.span("-", "muted") }
+		else
+			count_cell = tostring(#(repo.files or {}))
+		end
+		local name_cell
+		if repo.error ~= "" then
+			name_cell = { text = { ui.span(repo.name, "strong") }, dot = "error" }
+		else
+			name_cell = { ui.span(repo.name, "strong") }
+		end
+		local title = repo.root
+		if repo.kind == "git" and repo.branch_name and repo.branch_name ~= "" then
+			title = repo.branch_name
+			if repo.tracking and repo.tracking ~= "" then
+				title = title .. "  " .. repo.tracking
+			end
+		end
+		if repo.pending then
+			title = title .. "  (reading)"
+		end
+		table.insert(rows, {
+			id = "repo:" .. repo.id,
+			cells = { name_cell, count_cell },
+			title = title,
+		})
+	end
+
+	local selected_id = nil
+	if state.selected == "all-changes" or state.selected == "branch-changes" then
+		selected_id = state.selected
+	elseif state.selected ~= "" then
+		selected_id = "repo:" .. state.selected
+	end
+	local table_node = ui.table({
+		{ id = "name", head = "Workspace", grow = 1, truncate = "end" },
+		{ id = "count", head = "", align = "end", mono = true },
+	}, rows, {
 		selectable = true,
-		selected = state.selected,
-		empty = "No repositories in this manifest.",
+		selected = selected_id,
+		empty = "No repositories in this workspace.",
+	})
+	return ui.node("col", { key = "sidebar", gap = "sm" }, {
+		ui.text({
+			ui.span(state.mode == "tmr" and "Repositories" or (state.mode == "git" and "Repository" or "Folder"), "strong"),
+			ui.span("  " .. tostring(#visible), "muted"),
+		}),
+		table_node,
 	})
 end
 
-local function build_repo_detail(state)
-	local ui = tern.ui
-	local repo = find_selected(state)
-	if not repo then
-		return ui.card("Repositories", {
-			ui.text({ ui.span("Select a repository on the left to see its details.", "muted") }),
+local function file_status_tone(file, repo_kind)
+	if scan.is_conflict_code(file.code) then
+		return "error"
+	end
+	if file.untracked then
+		return "info"
+	end
+	if repo_kind == "svn" and file.code == "" then
+		return "muted"
+	end
+	return "warning"
+end
+
+local function build_file_stats_cell(ui, repo, file)
+	if file.binary then
+		return { ui.span("Binary", "muted") }
+	end
+	if file.added ~= nil or file.removed ~= nil then
+		local spans = {}
+		if file.added ~= nil then
+			table.insert(spans, ui.span("+" .. tostring(file.added), "success"))
+		end
+		if file.removed ~= nil then
+			if #spans > 0 then
+				table.insert(spans, " ")
+			end
+			table.insert(spans, ui.span("-" .. tostring(file.removed), "error"))
+		end
+		return spans
+	end
+	if repo.kind == "svn" then
+		local code = file.code or ""
+		if string.sub(code, 1, 1) == "." and string.sub(code, 2, 2) ~= "." and string.sub(code, 2, 2) ~= "S" then
+			return { ui.span("Properties", "muted") }
+		end
+	end
+	return { ui.span("-", "muted") }
+end
+
+local function build_files_pane(state, ui, entries)
+	local selected = state.selected
+	local repo = find_selected_repo(state)
+	local title = "Files"
+	local subtitle = ""
+	local buttons = {}
+	local empty_message = ""
+
+	if state.mode == "tmr" and (selected == "all-changes" or selected == "branch-changes") then
+		local branch = selected == "branch-changes"
+		title = branch and "Branch changes" or "All changes"
+		subtitle = tostring(#entries) .. (#entries == 1 and " file" or " files")
+		buttons = {
+			ui.button("Working tree", {
+				size = "sm",
+				on = not branch,
+				actions = { click = "file-scope=working" },
+			}),
+			ui.button("Branch", {
+				size = "sm",
+				on = branch,
+				actions = { click = "file-scope=branch" },
+			}),
+		}
+		if branch and state.branch_loading then
+			empty_message = "Reading branch changes..."
+		elseif state.scanning and #entries == 0 then
+			empty_message = "Reading repository status..."
+		elseif #entries == 0 then
+			empty_message = branch and "No branch changes." or "No local changes."
+		end
+	elseif repo then
+		title = repo.name
+		if repo.kind == "git" then
+			local label = repo.revision_display or ""
+			if repo.tracking and repo.tracking ~= "" then
+				label = label .. " " .. repo.tracking
+			end
+			subtitle = label
+			buttons = {
+				ui.button("Working tree", {
+					size = "sm",
+					on = state.file_scope ~= "branch",
+					actions = { click = "file-scope=working" },
+				}),
+				ui.button("Branch", {
+					size = "sm",
+					on = state.file_scope == "branch",
+					actions = { click = "file-scope=branch" },
+				}),
+				ui.button("Git block", {
+					size = "sm",
+					actions = { click = "open-git" },
+				}),
+			}
+		else
+			subtitle = repo.revision_display or ""
+		end
+		if repo.error ~= "" then
+			empty_message = repo.error
+		elseif state.file_scope == "branch" and repo.kind == "git" then
+			if not repo.branch or repo.branch.loading then
+				empty_message = "Reading the branch..."
+			elseif repo.branch.note and repo.branch.note ~= "" then
+				empty_message = repo.branch.note
+			elseif repo.branch.error and repo.branch.error ~= "" then
+				empty_message = repo.branch.error
+			elseif #entries == 0 then
+				empty_message = "No changes since the branch point."
+			end
+		elseif repo.pending and #entries == 0 then
+			empty_message = state.mode == "files" and "Reading the folder..." or "Reading repository status..."
+		elseif state.mode == "files" and #entries == 0 then
+			empty_message = "This folder has no files."
+		elseif #entries == 0 then
+			empty_message = "No local changes."
+		end
+	else
+		empty_message = "Select a workspace entry."
+	end
+
+	local aggregate = state.mode == "tmr" and (selected == "all-changes" or selected == "branch-changes")
+	local cols = {
+		{ id = "status", head = "", priority = 3, mono = true },
+	}
+	if aggregate then
+		table.insert(cols, { id = "repo", head = "Repository", priority = 1, truncate = "end" })
+	end
+	table.insert(cols, { id = "path", head = "File", grow = 1, truncate = "middle" })
+	table.insert(cols, { id = "stats", head = "+/-", align = "end", priority = 2, mono = true })
+
+	local rows = {}
+	for _, entry in ipairs(entries) do
+		local file = entry.file
+		local repo_for_file = entry.repo
+		local label = scan.short_status(file, repo_for_file.kind)
+		local detail = scan.status_detail(file, repo_for_file.kind)
+		local cells = {}
+		if label == "" then
+			table.insert(cells, "")
+		else
+			table.insert(cells, { badge = { text = label, tone = file_status_tone(file, repo_for_file.kind) } })
+		end
+		if aggregate then
+			table.insert(cells, { ui.span(repo_for_file.name, "muted") })
+		end
+		local path_cell = { text = { ui.path(file.path, repo_for_file.root) }, title = detail ~= "" and (detail .. " - " .. file.path) or file.path }
+		table.insert(cells, path_cell)
+		table.insert(cells, build_file_stats_cell(ui, repo_for_file, file))
+		table.insert(rows, {
+			id = entry.row_id,
+			cells = cells,
+			title = detail ~= "" and (detail .. " - " .. file.path) or file.path,
 		})
 	end
-	local branch = repo.expected_branch or ""
-	return ui.col({
-		ui.card(ui.span(repo.name, "strong"), {
-			ui.kv({
-				{ "Path", ui.span(repo.root, "mono") },
-				{ "Workspace path", ui.span(repo.label, "mono") },
-				{ "Type", repo.kind },
-				{ "Expected branch", branch ~= "" and branch or "-" },
+
+	local table_node = ui.table(cols, rows, {
+		selectable = true,
+		selected = state.file_selected,
+		empty = empty_message,
+	})
+
+	local head_left = ui.row({
+		ui.text({ ui.span(title, "strong") }),
+		ui.text({ ui.span(subtitle, "muted") }),
+	})
+	local header = ui.node("row", {
+		key = "files-head",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+	}, { head_left, ui.row(buttons) })
+	return ui.node("col", { key = "files-pane", gap = "sm" }, { header, table_node })
+end
+
+local function build_repo_detail_card(state, repo, ui)
+	if not repo then
+		return ui.card("Workspace", {
+			ui.text({ ui.span("Select a workspace entry on the left to see its details.", "muted") }),
+		})
+	end
+	local branch_text = repo.expected_branch or ""
+	if branch_text == "" then
+		branch_text = "-"
+	end
+	local current_branch = repo.revision_display or ""
+	if repo.kind == "git" and repo.branch_name and repo.branch_name ~= "" then
+		current_branch = repo.branch_name
+		if repo.tracking and repo.tracking ~= "" then
+			current_branch = current_branch .. "  " .. repo.tracking
+		end
+	end
+	local children = {
+		ui.kv({
+			{ "Path", ui.span(repo.root, "mono") },
+			{ "Workspace path", ui.span(repo.label, "mono") },
+			{ "Type", repo.kind },
+			{ "Branch", current_branch ~= "" and current_branch or "-" },
+			{ "Expected branch", branch_text },
+		}),
+	}
+	if repo.error and repo.error ~= "" then
+		table.insert(children, ui.text({ ui.span(repo.error, "error") }))
+	end
+	if repo.branch and repo.branch.loaded and repo.branch.point then
+		local count_text = tostring(repo.branch.commits or 0) .. " commit" .. ((repo.branch.commits or 0) == 1 and "" or "s")
+		table.insert(children, ui.text({
+			ui.span("Branch scope: ", "muted"),
+			ui.span("vs " .. (repo.branch.base or "") .. " · " .. count_text, "muted"),
+		}))
+	end
+	table.insert(children, ui.text({ ui.span("Select a file to view its diff. Click a file path to open it in Tern.", "muted") }))
+	if repo.kind == "git" then
+		table.insert(children, ui.row({
+			ui.button("Open in Git block", {
+				size = "sm",
+				actions = { click = "open-git" },
 			}),
-		}, { meta = repo.label }),
-		ui.card("Workspace", {
+		}))
+	end
+	return ui.card(ui.span(repo.name, "strong"), children, { meta = repo.label })
+end
+
+local function build_diff_pane(state, ui)
+	local diff = state.diff
+	if state.file_selected and diff then
+		local repo = find_repo(state, diff.repo_id or "")
+		local rel = diff.path or ""
+		local head_spans = {}
+		if repo then
+			table.insert(head_spans, ui.path(rel, repo.root))
+		else
+			table.insert(head_spans, ui.span(rel, "strong"))
+		end
+		local meta_parts = {}
+		if repo then
+			table.insert(meta_parts, repo.name)
+		end
+		if diff.scope == "branch" then
+			table.insert(meta_parts, "branch")
+		end
+		local body = {}
+		if diff.loading then
+			table.insert(body, ui.text({ ui.span("Reading diff...", "muted") }))
+		elseif diff.error and diff.error ~= "" then
+			table.insert(body, ui.text({ ui.span(diff.error, "error") }))
+		elseif diff.patch and diff.patch ~= "" then
+			table.insert(body, ui.diff(diff.patch, rel))
+		else
+			table.insert(body, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
+		end
+		return ui.col({
+			ui.card(head_spans, body, { meta = table.concat(meta_parts, " / ") }),
+		})
+	end
+
+	if state.mode == "tmr" and (state.selected == "all-changes" or state.selected == "branch-changes") then
+		local branch = state.selected == "branch-changes"
+		return ui.col({
+			ui.card(branch and "Branch changes" or "All changes", {
+				ui.text({ ui.span("Select a file on the left to view its diff.", "muted") }),
+			}),
+		})
+	end
+
+	local repo = find_selected_repo(state)
+	if repo then
+		local workspace_card = ui.card("Workspace", {
 			ui.kv({
-				{ "Root", ui.span(state.workspace_root, "mono") },
+				{ "Root", ui.span(state.workspace_root ~= "" and state.workspace_root or state.workspace, "mono") },
 				{ "Manifest", state.manifest_path ~= "" and ui.span(state.manifest_path, "mono") or "-" },
 				{ "Projects", tostring(#state.repos) },
 			}),
+		})
+		return ui.col({ build_repo_detail_card(state, repo, ui), workspace_card })
+	end
+	return ui.col({
+		ui.card("Workspace", {
+			ui.text({ ui.span("Select a workspace entry on the left.", "muted") }),
 		}),
 	})
 end
@@ -424,38 +2338,40 @@ end
 local function build_view(state, cx)
 	local ui = tern.ui
 	local children = {}
-
+	local mode_title = state.mode == "git" and "Git" or (state.mode == "files" and "Files" or "TMR")
 	local meta_text = state.workspace_root ~= "" and state.workspace_root or state.workspace
 	if meta_text == "" then
 		meta_text = "(no workspace directory)"
 	end
+
 	local head_left = ui.row({
-		ui.text({ ui.span("TMR", "title"), ui.span("  " .. meta_text, "muted") }),
+		ui.text({ ui.span(mode_title, "title"), ui.span("  " .. meta_text, "muted") }),
 		ui.badge(mode_label(state.mode), mode_tone(state.mode)),
 	})
-	local head_right = ui.row({
-		ui.button("All repositories", {
+	local right_children = {}
+	if state.mode == "tmr" then
+		table.insert(right_children, ui.button("All repositories", {
 			size = "sm",
-			on = state.scope == "all",
+			on = state.scope ~= "current",
 			actions = { click = "scope=all" },
-		}),
-		ui.button("Current directory", {
+		}))
+		table.insert(right_children, ui.button("Current directory", {
 			size = "sm",
 			on = state.scope == "current",
 			actions = { click = "scope=current" },
-		}),
-		ui.button("Refresh", {
-			size = "sm",
-			busy = state.busy,
-			actions = { click = "refresh" },
-		}),
-	})
+		}))
+	end
+	table.insert(right_children, ui.button("Refresh", {
+		size = "sm",
+		busy = state.scanning == true or state.branch_loading == true,
+		actions = { click = "refresh" },
+	}))
 	table.insert(children, ui.node("row", {
 		key = "head",
 		gap = "md",
 		align = "center",
 		justify = "between",
-	}, { head_left, head_right }))
+	}, { head_left, ui.row(right_children) }))
 
 	if state.mode == "loading" then
 		table.insert(children, ui.card("Workspace", {
@@ -467,29 +2383,21 @@ local function build_view(state, cx)
 			ui.text(state.error ~= "" and state.error or "unknown error"),
 			ui.text({ ui.span(meta_text, "muted mono") }),
 		}))
-	elseif state.mode == "files" then
-		table.insert(children, ui.card("Workspace", {
-			ui.kv({
-				{ "Folder", ui.span(meta_text, "mono") },
-				{ "Mode", "Files" },
-				{ "Note", "No tmr.yml found, and the folder is not inside a Git repository." },
-			}),
-		}))
 	else
-		local left_pane = ui.col({
-			ui.row({
-				ui.text({ ui.span(state.mode == "tmr" and "Repositories" or "Repository", "strong") }),
-				ui.text({ ui.span("  " .. tostring(#state.repos), "muted") }),
-			}),
-			build_repo_table(state),
-		})
-		local right_pane = build_repo_detail(state)
+		local entries = displayed_entries(state)
+		local sidebar = build_sidebar(state, ui)
+		local files_pane = build_files_pane(state, ui, entries)
+		local diff_pane = build_diff_pane(state, ui)
 		table.insert(children, ui.node("split", {
 			key = "body",
 			grow = 1,
-			sizes = { 0.38, 0.62 },
-			min = { "26ch", "30ch" },
-		}, { left_pane, right_pane }))
+			sizes = { 0.24, 0.36, 0.40 },
+			min = { "18ch", "24ch", "28ch" },
+		}, {
+			ui.col({ sidebar }),
+			ui.col({ files_pane }),
+			ui.col({ diff_pane }),
+		}))
 	end
 
 	local dock = ui.col({
@@ -497,6 +2405,14 @@ local function build_view(state, cx)
 			ui.text({
 				ui.span("j/k", "key"),
 				" select   ",
+				ui.span("tab", "key"),
+				" files   ",
+				ui.span("w", "key"),
+				" working   ",
+				ui.span("b", "key"),
+				" branch   ",
+				ui.span("enter", "key"),
+				" open   ",
 				ui.span("r", "key"),
 				" refresh",
 			}),
@@ -507,6 +2423,69 @@ local function build_view(state, cx)
 		dock = dock,
 	}
 end
+
+local function select_sidebar_item(rec, item_id)
+	local ok = set_selected(rec, item_id)
+	if ok then
+		rec.state.focus = "repos"
+	end
+	return ok
+end
+
+local function move_selection(rec, delta)
+	local state = rec.state
+	if state.focus == "files" then
+		local entries = displayed_entries(state)
+		if #entries == 0 then
+			return false
+		end
+		local current = 0
+		for i, entry in ipairs(entries) do
+			if entry.row_id == state.file_selected then
+				current = i
+				break
+			end
+		end
+		local target = current
+		if target == 0 then
+			target = delta > 0 and 1 or #entries
+		else
+			target = math.max(1, math.min(#entries, target + delta))
+		end
+		if target == current then
+			return false
+		end
+		select_file_entry(rec, entries[target], nil)
+		return true
+	end
+
+	local items = sidebar_items(state)
+	if #items == 0 then
+		return false
+	end
+	local current = 0
+	for i, item in ipairs(items) do
+		if item.id == state.selected then
+			current = i
+			break
+		end
+	end
+	local target = current
+	if target == 0 then
+		target = delta > 0 and 1 or #items
+	else
+		target = math.max(1, math.min(#items, target + delta))
+	end
+	if target == current then
+		return false
+	end
+	if set_selected(rec, items[target].id) then
+		return true
+	end
+	return false
+end
+
+-- Block definition ----------------------------------------------------------
 
 tern.block.define("tmr", {
 	init = function(cx, args, saved)
@@ -531,7 +2510,12 @@ tern.block.define("tmr", {
 			scope = "all",
 			scope_explicit = false,
 			selected = "",
-			busy = true,
+			file_scope = "working",
+			focus = "repos",
+			file_selected = nil,
+			diff = nil,
+			scanning = true,
+			branch_loading = false,
 			error = "",
 		}
 		if saved then
@@ -542,6 +2526,9 @@ tern.block.define("tmr", {
 			if type(saved.selected) == "string" then
 				state.selected = saved.selected
 			end
+			if saved.file_scope == "working" or saved.file_scope == "branch" then
+				state.file_scope = saved.file_scope
+			end
 		end
 
 		local rec = {
@@ -551,7 +2538,13 @@ tern.block.define("tmr", {
 			alive = true,
 			initialized = false,
 			generation = 0,
+			discovery_seq = 0,
+			scan_job = nil,
+			branch_job = nil,
+			diff_seq = 0,
 			waiters = {},
+			diff_waiters = {},
+			last_active = tern.now(),
 		}
 		blocks[cx.pane] = rec
 
@@ -587,6 +2580,7 @@ tern.block.define("tmr", {
 			return false
 		end
 		rec.cx = cx
+		rec.last_active = tern.now()
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
@@ -594,23 +2588,62 @@ tern.block.define("tmr", {
 		if name == "r" then
 			start_discovery(rec)
 			return true
+		elseif name == "w" then
+			local ok = set_file_scope(rec, "working")
+			return ok == true
+		elseif name == "b" then
+			local ok = set_file_scope(rec, "branch")
+			return ok == true
+		elseif name == "tab" or name == "right" then
+			if state.focus ~= "files" then
+				state.focus = "files"
+				return true
+			end
+			return false
+		elseif name == "left" or name == "escape" then
+			if state.focus == "files" then
+				state.focus = "repos"
+				return true
+			end
+			return false
+		elseif name == "enter" then
+			if state.focus ~= "files" then
+				state.focus = "files"
+				return true
+			end
+			local entry = state.file_selected and find_entry_by_row(state, state.file_selected) or nil
+			if not entry then
+				local entries = displayed_entries(state)
+				if #entries > 0 then
+					entry = entries[1]
+					select_file_entry(rec, entry, nil)
+				end
+			end
+			if not entry then
+				return false
+			end
+			local abs = util.join(entry.repo.root, entry.file.path)
+			local ok = pcall(function()
+				rec.cx:open(abs)
+			end)
+			return ok
 		elseif name == "j" or name == "down" then
 			return move_selection(rec, 1)
 		elseif name == "k" or name == "up" then
 			return move_selection(rec, -1)
-		elseif name == "home" and #state.repos > 0 then
-			if state.selected == state.repos[1].id then
-				return false
+		elseif name == "home" then
+			if state.focus == "repos" then
+				local ok = select_sidebar_item(rec, sidebar_items(state)[1] and sidebar_items(state)[1].id or "")
+				return ok == true
 			end
-			state.selected = state.repos[1].id
-			return true
-		elseif name == "end" and #state.repos > 0 then
-			local last = state.repos[#state.repos].id
-			if state.selected == last then
-				return false
+			return false
+		elseif name == "end" then
+			if state.focus == "repos" then
+				local items = sidebar_items(state)
+				local ok = items[#items] and select_sidebar_item(rec, items[#items].id)
+				return ok == true
 			end
-			state.selected = last
-			return true
+			return false
 		end
 		return false
 	end,
@@ -621,15 +2654,39 @@ tern.block.define("tmr", {
 			return
 		end
 		rec.cx = cx
+		rec.last_active = tern.now()
 		if ev.ev == "select" or ev.ev == "activate" then
-			if ev.item then
-				select_repo(state, ev.item)
+			local item = ev.item
+			if type(item) ~= "string" then
+				return
+			end
+			if item == "all-changes" or item == "branch-changes" then
+				state.focus = "repos"
+				set_selected(rec, item)
+			elseif util.starts_with(item, "repo:") then
+				state.focus = "repos"
+				set_selected(rec, string.sub(item, 6))
+			elseif util.starts_with(item, "file:") then
+				state.focus = "files"
+				local entry = find_entry_by_row(state, item)
+				if entry then
+					select_file_entry(rec, entry, nil)
+				end
 			end
 		elseif ev.ev == "action" then
 			if ev.act == "scope" then
 				set_scope(rec, tostring(ev.value or ""))
 			elseif ev.act == "refresh" then
 				start_discovery(rec)
+			elseif ev.act == "file-scope" then
+				set_file_scope(rec, tostring(ev.value or ""))
+			elseif ev.act == "open-git" then
+				local ok, err = open_git_block(rec, nil)
+				if not ok then
+					pcall(function()
+						rec.cx:toast("warning", "TMR", tostring(err or "Select a Git repository first."))
+					end)
+				end
 			end
 		end
 	end,
@@ -639,6 +2696,7 @@ tern.block.define("tmr", {
 			workspace = state.workspace,
 			scope = state.scope,
 			selected = state.selected,
+			file_scope = state.file_scope,
 		}
 	end,
 
@@ -685,5 +2743,126 @@ tern.on("message", function(ev, cx)
 	end
 	return result
 end)
+
+-- CLI request queue --------------------------------------------------------
+
+local CLI_REQUEST_DIR = tern.plugin.data .. "/cli/requests"
+local CLI_RESPONSE_DIR = tern.plugin.data .. "/cli/responses"
+local CLI_POLL_MS = 100
+local CLI_MAX_PER_TICK = 8
+local CLI_ID_PATTERN = "^[%w_%-]+$"
+
+pcall(tern.fs.mkdir, CLI_REQUEST_DIR)
+pcall(tern.fs.mkdir, CLI_RESPONSE_DIR)
+
+local function cli_write_response(id, payload)
+	local ok, encoded = pcall(tern.json.encode, payload)
+	if not ok then
+		tern.log.warn("tern-tmr: could not encode CLI response: " .. tostring(encoded))
+		return
+	end
+	local write_ok, write_err = pcall(tern.fs.write, CLI_RESPONSE_DIR .. "/" .. id .. ".json", encoded)
+	if not write_ok then
+		tern.log.warn("tern-tmr: could not write CLI response: " .. tostring(write_err))
+	end
+end
+
+local function pick_cli_block(wanted_pane)
+	if wanted_pane then
+		local rec = blocks[wanted_pane]
+		if rec and rec.alive then
+			return rec
+		end
+	end
+	local best = nil
+	for _, rec in pairs(blocks) do
+		if rec.alive and (not best or (rec.last_active or 0) > (best.last_active or 0)) then
+			best = rec
+		end
+	end
+	return best
+end
+
+local function process_cli_file(name, path)
+	local id = string.gsub(name, "%.json$", "")
+	if not string.match(id, CLI_ID_PATTERN) then
+		return
+	end
+	local read_ok, text = pcall(tern.fs.read, path, 64 * 1024)
+	if not read_ok then
+		pcall(tern.fs.remove, path)
+		cli_write_response(id, { ok = false, error = "cannot read request: " .. tostring(text) })
+		return
+	end
+	local decode_ok, request = pcall(tern.json.decode, text)
+	if not decode_ok or type(request) ~= "table" then
+		pcall(tern.fs.remove, path)
+		cli_write_response(id, { ok = false, error = "invalid request JSON" })
+		return
+	end
+	pcall(tern.fs.remove, path)
+	local op = request.op
+	if type(op) ~= "string" or op == "" then
+		cli_write_response(id, { ok = false, error = "missing request op" })
+		return
+	end
+	if op == "open" then
+		cli_write_response(id, { ok = false, error = "open is handled by a Tern window" })
+		return
+	end
+	if op == "ping" then
+		cli_write_response(id, { ok = true, plugin = PLUGIN_ID, version = VERSION })
+		return
+	end
+	local rec = pick_cli_block(type(request.pane) == "number" and request.pane or nil)
+	if not rec then
+		cli_write_response(id, { ok = false, error = "no TMR block open (run `tmr open` first)" })
+		return
+	end
+	local args = request.args
+	if type(args) ~= "table" then
+		args = {}
+	end
+	local ev = {
+		reply = function(self, payload)
+			cli_write_response(id, payload)
+		end,
+	}
+	local ok, result = pcall(dispatch, rec, op, args, ev)
+	if not ok then
+		cli_write_response(id, { ok = false, error = tostring(result) })
+	elseif type(result) == "table" then
+		cli_write_response(id, result)
+	end
+	-- nil means the command answers asynchronously through ev:reply.
+end
+
+local function cli_tick()
+	local ok, err = pcall(function()
+		local names = tern.fs.list(CLI_REQUEST_DIR)
+		if type(names) ~= "table" then
+			return
+		end
+		local handled = 0
+		for _, name in ipairs(names) do
+			if handled >= CLI_MAX_PER_TICK then
+				break
+			end
+			if string.sub(name, -5) == ".json" then
+				handled = handled + 1
+				local file_ok, file_err = pcall(process_cli_file, name, CLI_REQUEST_DIR .. "/" .. name)
+				if not file_ok then
+					tern.log.warn("tern-tmr: CLI request failed: " .. tostring(file_err))
+				end
+			end
+		end
+	end)
+	if not ok then
+		tern.log.warn("tern-tmr: CLI poll failed: " .. tostring(err))
+	end
+	tern.timer(CLI_POLL_MS, cli_tick)
+end
+
+tern.timer(CLI_POLL_MS, cli_tick)
 
 tern.log.info("tern-tmr host ready (plugin data: " .. tostring(tern.plugin.data) .. ")")
