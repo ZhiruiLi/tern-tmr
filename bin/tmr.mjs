@@ -34,6 +34,9 @@ Commands:
                        (by name, workspace path or 1-based index).
   changes working|branch
                        Switch the file list between working tree and branch changes.
+  mode inline|split|source
+                       Switch the file preview between inline diff, split diff and
+                       the original file source.
   diff <path>          Select a file and wait for its native diff patch.
   open-file <path>     Open a file in Tern's default file block.
   open-git [<repo>]    Open or focus the Git block linked to the TMR panel.
@@ -246,6 +249,13 @@ function buildRequest(positionals, options) {
     case "changes": {
       if (rest.length !== 1 || (rest[0] !== "working" && rest[0] !== "branch")) {
         throw new UsageError("changes expects 'working' or 'branch'");
+      }
+      args.push(rest[0]);
+      break;
+    }
+    case "mode": {
+      if (rest.length !== 1) {
+        throw new UsageError("mode expects 'inline', 'split' or 'source'");
       }
       args.push(rest[0]);
       break;

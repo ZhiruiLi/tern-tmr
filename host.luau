@@ -283,9 +283,12 @@ local function diff_meta(diff, with_patch)
 		error = diff.error or "",
 		note = diff.note or "",
 		binary = diff.binary == true,
+		source_error = diff.source_error or "",
+		has_source = diff.source_error == "" and (diff.source or "") ~= "",
 	}
 	if with_patch then
 		out.patch = diff.patch or ""
+		out.source = diff.source or ""
 	end
 	return out
 end
@@ -424,6 +427,7 @@ local function make_snapshot(state, with_patch)
 		files = tern.json.array(files),
 		file_selected = state.file_selected,
 		diff = diff_meta(state.diff, with_patch),
+		diff_mode = state.diff_mode or "inline",
 		operation_running = state.operation_running == true,
 		show_report = state.show_report == true,
 		report = report_info,
@@ -641,6 +645,21 @@ local function set_file_scope(rec, scope)
 	if scope == "branch" then
 		ensure_branch_loaded(rec)
 	end
+	return true
+end
+
+local DIFF_MODES = {
+	inline = true,
+	split = true,
+	source = true,
+}
+
+local function set_diff_mode(rec, mode)
+	local value = tostring(mode or "")
+	if not DIFF_MODES[value] then
+		return false, "diff mode must be 'inline', 'split' or 'source'"
+	end
+	rec.state.diff_mode = value
 	return true
 end
 
@@ -1614,6 +1633,25 @@ local function compute_diff_for_entry(rec, entry, cb)
 	cb({ patch = "", note = "", error = "Unsupported repository type: " .. tostring(repo.kind), binary = false })
 end
 
+local function read_source_for_entry(entry)
+	local abs = util.join(entry.repo.root, util.to_slash(entry.file.path))
+	local exists = false
+	pcall(function()
+		exists = tern.fs.exists(abs)
+	end)
+	if not exists then
+		return nil, "File does not exist in the working tree."
+	end
+	local ok, text = pcall(tern.fs.read, abs, MAX_PREVIEW_BYTES)
+	if not ok or type(text) ~= "string" then
+		return nil, "Cannot read the file."
+	end
+	if scan.is_binary_text(text) then
+		return nil, "Binary file."
+	end
+	return text, ""
+end
+
 local function finish_diff(rec, seq, result)
 	if not rec.alive or rec.diff_seq ~= seq then
 		return
@@ -1630,6 +1668,8 @@ local function finish_diff(rec, seq, result)
 		note = result.note or "",
 		binary = result.binary == true,
 		patch = result.patch or "",
+		source = meta.source or "",
+		source_error = meta.source_error or "",
 	}
 	local waiters = rec.diff_waiters
 	rec.diff_waiters = {}
@@ -1653,6 +1693,7 @@ end
 
 select_file_entry = function(rec, entry, ev)
 	local state = rec.state
+	local source, source_error = read_source_for_entry(entry)
 	state.file_selected = entry.row_id
 	state.diff = {
 		loading = true,
@@ -1664,6 +1705,8 @@ select_file_entry = function(rec, entry, ev)
 		note = "",
 		binary = entry.file.binary == true,
 		patch = "",
+		source = source or "",
+		source_error = source_error or "",
 	}
 	rec.diff_seq = rec.diff_seq + 1
 	local seq = rec.diff_seq
@@ -1684,6 +1727,22 @@ select_file_entry = function(rec, entry, ev)
 		completed = true
 	end)
 	return completed
+end
+
+local function open_entry_file(rec, entry)
+	if not entry then
+		return false
+	end
+	local abs = util.join(entry.repo.root, entry.file.path)
+	local ok = pcall(function()
+		rec.cx:open(abs)
+	end)
+	if not ok then
+		pcall(function()
+			rec.cx:toast("warning", "TMR", "Cannot open file: " .. tostring(entry.file.path))
+		end)
+	end
+	return ok
 end
 
 local function resolve_diff_entry(rec, target)
@@ -2626,6 +2685,13 @@ local function dispatch(rec, cmd, args, ev)
 		end
 		request_render(rec)
 		return make_snapshot(state, false)
+	elseif cmd == "mode" then
+		local ok, err = set_diff_mode(rec, tostring(args[1] or ""))
+		if not ok then
+			return { ok = false, error = err }
+		end
+		request_render(rec)
+		return make_snapshot(state, false)
 	elseif cmd == "select" then
 		local ok, err = set_selected(rec, tostring(args[1] or ""))
 		if not ok then
@@ -3056,7 +3122,7 @@ local function build_files_pane(state, ui, entries)
 		if aggregate then
 			table.insert(cells, { ui.span(repo_for_file.name, "muted") })
 		end
-		local path_cell = { text = { ui.path(file.path, repo_for_file.root) }, title = detail ~= "" and (detail .. " - " .. file.path) or file.path }
+		local path_cell = { text = { ui.span(file.path, "path") }, title = detail ~= "" and (detail .. " - " .. file.path) or file.path }
 		table.insert(cells, path_cell)
 		table.insert(cells, build_file_stats_cell(ui, repo_for_file, file))
 		table.insert(rows, {
@@ -3121,7 +3187,7 @@ local function build_repo_detail_card(state, repo, ui)
 			ui.span("vs " .. (repo.branch.base or "") .. " · " .. count_text, "muted"),
 		}))
 	end
-	table.insert(children, ui.text({ ui.span("Select a file to view its diff. Click a file path to open it in Tern.", "muted") }))
+	table.insert(children, ui.text({ ui.span("Select a file to preview its diff or source; Open file opens it in Tern.", "muted") }))
 	local busy = state.scanning == true or state.operation_running == true
 	if repo.kind == "git" then
 		local git_active = state.git_open == true and util.path_key(state.git_root or "") == util.path_key(repo.root)
@@ -3167,15 +3233,11 @@ end
 
 local function build_diff_pane(state, ui)
 	local diff = state.diff
+	local mode = state.diff_mode or "inline"
 	if state.file_selected and diff then
 		local repo = find_repo(state, diff.repo_id or "")
 		local rel = diff.path or ""
-		local head_spans = {}
-		if repo then
-			table.insert(head_spans, ui.path(rel, repo.root))
-		else
-			table.insert(head_spans, ui.span(rel, "strong"))
-		end
+		local head_spans = { ui.span(rel, "strong") }
 		local meta_parts = {}
 		if repo then
 			table.insert(meta_parts, repo.name)
@@ -3183,13 +3245,56 @@ local function build_diff_pane(state, ui)
 		if diff.scope == "branch" then
 			table.insert(meta_parts, "branch")
 		end
-		local body = {}
-		if diff.loading then
+		local body = {
+			ui.node("row", { key = "diff-controls", gap = "sm", align = "center" }, {
+				ui.button("Inline", {
+					size = "sm",
+					on = mode == "inline",
+					actions = { click = "diff-mode=inline" },
+				}),
+				ui.button("Split", {
+					size = "sm",
+					on = mode == "split",
+					actions = { click = "diff-mode=split" },
+				}),
+				ui.button("Source", {
+					size = "sm",
+					on = mode == "source",
+					actions = { click = "diff-mode=source" },
+				}),
+				ui.button("Open file", {
+					size = "sm",
+					actions = { click = "open-file" },
+				}),
+			}),
+		}
+		if mode == "source" then
+			if diff.loading then
+				table.insert(body, ui.text({ ui.span("Reading file...", "muted") }))
+			elseif diff.source_error and diff.source_error ~= "" then
+				table.insert(body, ui.text({ ui.span(diff.source_error, "muted") }))
+			elseif diff.source and diff.source ~= "" then
+				local lang = string.match(rel, "%.([%w_]+)$")
+				table.insert(body, ui.node("code", {
+					key = "diff-source",
+					text = diff.source,
+					lang = lang,
+					numbers = true,
+				}))
+			else
+				table.insert(body, ui.text({ ui.span("No source available.", "muted") }))
+			end
+		elseif diff.loading then
 			table.insert(body, ui.text({ ui.span("Reading diff...", "muted") }))
 		elseif diff.error and diff.error ~= "" then
 			table.insert(body, ui.text({ ui.span(diff.error, "error") }))
 		elseif diff.patch and diff.patch ~= "" then
-			table.insert(body, ui.diff(diff.patch, rel))
+			table.insert(body, ui.node("diff", {
+				key = "diff-preview",
+				text = diff.patch,
+				path = rel,
+				mode = mode == "split" and "split" or "unified",
+			}))
 		else
 			table.insert(body, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
 		end
@@ -3202,7 +3307,7 @@ local function build_diff_pane(state, ui)
 		local branch = state.selected == "branch-changes"
 		return ui.col({
 			ui.card(branch and "Branch changes" or "All changes", {
-				ui.text({ ui.span("Select a file on the left to view its diff.", "muted") }),
+				ui.text({ ui.span("Select a file on the left to preview its diff or source.", "muted") }),
 			}),
 		})
 	end
@@ -3712,6 +3817,7 @@ tern.block.define("tmr", {
 			git_pane = nil,
 			git_root = "",
 			git_pending = false,
+			diff_mode = "inline",
 		}
 		if saved then
 			if saved.scope == "all" or saved.scope == "current" then
@@ -3723,6 +3829,9 @@ tern.block.define("tmr", {
 			end
 			if saved.file_scope == "working" or saved.file_scope == "branch" then
 				state.file_scope = saved.file_scope
+			end
+			if DIFF_MODES[saved.diff_mode or ""] then
+				state.diff_mode = saved.diff_mode
 			end
 		end
 
@@ -3830,18 +3939,12 @@ tern.block.define("tmr", {
 			if not entry then
 				local entries = displayed_entries(state)
 				if #entries > 0 then
-					entry = entries[1]
-					select_file_entry(rec, entry, nil)
+					select_file_entry(rec, entries[1], nil)
+					return true
 				end
-			end
-			if not entry then
 				return false
 			end
-			local abs = util.join(entry.repo.root, entry.file.path)
-			local ok = pcall(function()
-				rec.cx:open(abs)
-			end)
-			return ok
+			return open_entry_file(rec, entry)
 		elseif name == "j" or name == "down" then
 			return move_selection(rec, 1)
 		elseif name == "k" or name == "up" then
@@ -3908,6 +4011,16 @@ tern.block.define("tmr", {
 				end
 			elseif ev.act == "file-scope" then
 				set_file_scope(rec, tostring(ev.value or ""))
+			elseif ev.act == "diff-mode" then
+				local mode = tostring(ev.value or "")
+				if DIFF_MODES[mode] then
+					state.diff_mode = mode
+				end
+			elseif ev.act == "open-file" then
+				local entry = state.file_selected and find_entry_by_row(state, state.file_selected) or nil
+				if entry then
+					open_entry_file(rec, entry)
+				end
 			elseif ev.act == "open-git" then
 				local ok, err = toggle_git_block(rec)
 				if not ok then
@@ -3966,6 +4079,7 @@ tern.block.define("tmr", {
 			scope = state.scope,
 			selected = state.selected,
 			file_scope = state.file_scope,
+			diff_mode = state.diff_mode,
 		}
 	end,
 
