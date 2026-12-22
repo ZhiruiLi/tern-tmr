@@ -25,8 +25,10 @@ features.
     ref) or its upstream, without fetching.
   - Selecting a file previews it in the right pane with mode buttons:
     **Inline** (unified diff), **Split** (side-by-side diff) and **Source**
-    (highlighted original file). **Open file** (or double Enter) still opens the
-    file in Tern's native file block, and **Close** returns the right pane to
+    (highlighted original file). The preview mirrors Tern's native Git block
+    diff: path/stats header, accent hunk headers, tinted rows and hatched
+    missing sides. **Open file** (or double Enter) still opens the file in
+    Tern's native file block, and **Close** returns the right pane to
     repository details. The preview scrolls inside its own pane. File paths in
     the list are selectable text, so clicking one previews its diff instead of
     leaving the panel. While a preview is open, keys `i` / `s` / `o` switch

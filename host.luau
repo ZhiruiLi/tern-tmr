@@ -283,6 +283,8 @@ local function diff_meta(diff, with_patch)
 		error = diff.error or "",
 		note = diff.note or "",
 		binary = diff.binary == true,
+		added = diff.added,
+		removed = diff.removed,
 		source_error = diff.source_error or "",
 		has_source = diff.source_error == "" and (diff.source or "") ~= "",
 	}
@@ -1644,6 +1646,8 @@ local function finish_diff(rec, seq, result)
 		error = result.error or "",
 		note = result.note or "",
 		binary = result.binary == true,
+		added = meta.added,
+		removed = meta.removed,
 		patch = result.patch or "",
 		source = meta.source or "",
 		source_error = meta.source_error or "",
@@ -1681,6 +1685,8 @@ select_file_entry = function(rec, entry, ev)
 		error = "",
 		note = "",
 		binary = entry.file.binary == true,
+		added = entry.file.added,
+		removed = entry.file.removed,
 		patch = "",
 		source = source or "",
 		source_error = source_error or "",
@@ -3032,13 +3038,114 @@ local function build_repo_detail_card(state, repo, ui)
 	return ui.card(ui.span(repo.name, "strong"), children, { meta = repo.label })
 end
 
+local function parse_diff_hunks(patch)
+	local hunks = {}
+	local current = nil
+	for _, line in ipairs(util.lines(patch or "")) do
+		if string.sub(line, 1, 2) == "@@" then
+			local old_start, old_count, new_start, new_count, context = string.match(
+				line,
+				"^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@(.*)$"
+			)
+			if old_start then
+				local range = string.match(line, "^(@@ [^@]+ @@)") or line
+				current = {
+					old_start = tonumber(old_start) or 1,
+					old_count = old_count ~= "" and (tonumber(old_count) or 1) or 1,
+					new_start = tonumber(new_start) or 1,
+					new_count = new_count ~= "" and (tonumber(new_count) or 1) or 1,
+					range = range,
+					context = util.trim(context or ""),
+					lines = {},
+				}
+				table.insert(hunks, current)
+			end
+		elseif string.sub(line, 1, 11) == "diff --git " then
+			current = nil
+		elseif current then
+			local marker = string.sub(line, 1, 1)
+			if marker == "+" or marker == "-" or marker == " " then
+				table.insert(current.lines, line)
+			end
+		end
+	end
+	return hunks
+end
+
+local function build_diff_hunks_view(diff, rel, mode, ui)
+	local hunks = parse_diff_hunks(diff.patch or "")
+	if #hunks == 0 then
+		return ui.node("diff", {
+			key = "diff-preview",
+			text = diff.patch,
+			path = rel,
+			mode = mode == "split" and "split" or "unified",
+		})
+	end
+	local nodes = {}
+	local previous = nil
+	for index, hunk in ipairs(hunks) do
+		if previous then
+			local gap = hunk.old_start - (previous.old_start + previous.old_count)
+			if gap > 0 then
+				local label = gap == 1 and "⋯ 1 unchanged line" or ("⋯ " .. tostring(gap) .. " unchanged lines")
+				table.insert(nodes, ui.node("row", {
+					key = "diff-gap-" .. tostring(index),
+					role = "tmr.diff-gap",
+				}, {
+					ui.text({ ui.span(label, "muted") }),
+				}))
+			end
+		end
+		local header_spans = { ui.span(hunk.range) }
+		if hunk.context ~= "" then
+			table.insert(header_spans, ui.span("  " .. hunk.context, "muted"))
+		end
+		table.insert(nodes, ui.node("row", {
+			key = "diff-hunk-head-" .. tostring(index),
+			role = "tmr.diff-hunk",
+		}, {
+			ui.text(header_spans),
+		}))
+		table.insert(nodes, ui.node("diff", {
+			key = "diff-hunk-" .. tostring(index),
+			hunks = {
+				{
+					oldStart = hunk.old_start,
+					newStart = hunk.new_start,
+					lines = hunk.lines,
+				},
+			},
+			path = rel,
+			mode = mode == "split" and "split" or "unified",
+		}))
+		previous = hunk
+	end
+	return ui.node("col", { key = "diff-hunks", role = "tmr.diff-body", gap = "none" }, nodes)
+end
+
 local function build_diff_pane(state, ui)
 	local diff = state.diff
 	local mode = state.diff_mode or "inline"
 	if state.file_selected and diff then
 		local repo = find_repo(state, diff.repo_id or "")
 		local rel = diff.path or ""
-		local head_spans = { ui.span(rel, "strong") }
+		local directory, filename = string.match(rel, "^(.*/)([^/]+)$")
+		if not filename then
+			filename = rel
+			directory = ""
+		end
+		local head_spans = {}
+		if directory ~= "" then
+			table.insert(head_spans, ui.span(directory, "muted"))
+		end
+		table.insert(head_spans, ui.span(filename, "strong"))
+		if type(diff.added) == "number" or type(diff.removed) == "number" then
+			table.insert(head_spans, "  ")
+			table.insert(head_spans, ui.span("+" .. tostring(diff.added or 0), "success"))
+			table.insert(head_spans, " ")
+			table.insert(head_spans, ui.span("-" .. tostring(diff.removed or 0), "error"))
+		end
 		if repo then
 			table.insert(head_spans, ui.span("  " .. repo.name, "muted"))
 		end
@@ -3055,6 +3162,7 @@ local function build_diff_pane(state, ui)
 				local lang = string.match(rel, "%.([%w_]+)$")
 				table.insert(content, ui.node("code", {
 					key = "diff-source",
+					role = "tmr.preview-source",
 					text = diff.source,
 					lang = lang,
 					numbers = true,
@@ -3067,40 +3175,54 @@ local function build_diff_pane(state, ui)
 		elseif diff.error and diff.error ~= "" then
 			table.insert(content, ui.text({ ui.span(diff.error, "error") }))
 		elseif diff.patch and diff.patch ~= "" then
-			table.insert(content, ui.node("diff", {
-				key = "diff-preview",
-				text = diff.patch,
-				path = rel,
-				mode = mode == "split" and "split" or "unified",
-			}))
+			table.insert(content, build_diff_hunks_view(diff, rel, mode, ui))
 		else
 			table.insert(content, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
 		end
-		local controls = ui.node("row", { key = "diff-controls", gap = "sm", align = "center", wrap = true }, {
-			ui.button("Inline", {
-				size = "sm",
-				on = mode == "inline",
-				actions = { click = "diff-mode=inline" },
+		local controls = ui.node("row", {
+			key = "diff-controls",
+			role = "tmr.preview-controls",
+			gap = "sm",
+			align = "center",
+			justify = "between",
+			wrap = true,
+		}, {
+			ui.row({
+				ui.button("Inline", {
+					size = "sm",
+					on = mode == "inline",
+					actions = { click = "diff-mode=inline" },
+				}),
+				ui.button("Split", {
+					size = "sm",
+					on = mode == "split",
+					actions = { click = "diff-mode=split" },
+				}),
+				ui.button("Source", {
+					size = "sm",
+					on = mode == "source",
+					actions = { click = "diff-mode=source" },
+				}),
 			}),
-			ui.button("Split", {
-				size = "sm",
-				on = mode == "split",
-				actions = { click = "diff-mode=split" },
+			ui.row({
+				ui.button("Open file", {
+					size = "sm",
+					actions = { click = "open-file" },
+				}),
+				ui.button("Close", {
+					size = "sm",
+					title = "Close preview",
+					actions = { click = "diff-close" },
+				}),
 			}),
-			ui.button("Source", {
-				size = "sm",
-				on = mode == "source",
-				actions = { click = "diff-mode=source" },
-			}),
-			ui.button("Open file", {
-				size = "sm",
-				actions = { click = "open-file" },
-			}),
-			ui.button("Close", {
-				size = "sm",
-				title = "Close preview",
-				actions = { click = "diff-close" },
-			}),
+		})
+		local header = ui.node("col", {
+			key = "diff-header",
+			role = "tmr.preview-header",
+			gap = "xs",
+		}, {
+			ui.text(head_spans),
+			controls,
 		})
 		local scroll = ui.node("scroll", {
 			key = "diff-scroll",
@@ -3115,10 +3237,9 @@ local function build_diff_pane(state, ui)
 			role = "tmr.preview-pane",
 			grow = 1,
 			min = { h = 0 },
-			gap = "sm",
+			gap = "none",
 		}, {
-			ui.text(head_spans),
-			controls,
+			header,
 			scroll,
 		})
 	end
