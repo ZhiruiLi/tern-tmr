@@ -1,31 +1,66 @@
 /* Keep the TMR block within its pane and give the preview its own scroll area. */
-.sf-region.sf-main [data-role="tmr.body"] {
-	flex: 1 1 0;
+[data-role="tmr.main"] {
+	display: flex !important;
+	flex-direction: column !important;
+	overflow: hidden !important;
+	min-height: 0 !important;
+}
+
+[data-role="tmr.main"] > * {
 	min-height: 0;
 }
 
-.sf-region.sf-main [data-role="tmr.preview-pane"] {
-	display: flex;
-	flex-direction: column;
-	flex: 1 1 0;
-	min-height: 0;
+[data-role="tmr.main"] > [data-role="tmr.head"] {
+	flex: 0 0 auto;
 }
 
-.sf-region.sf-main [data-role="tmr.preview-card"] {
-	display: flex;
-	flex-direction: column;
-	flex: 1 1 0;
-	min-height: 0;
+[data-role="tmr.main"] > [data-role="tmr.body"] {
+	flex-grow: 1 !important;
+	flex-shrink: 1 !important;
+	flex-basis: 0px !important;
+	min-height: 0px !important;
+	overflow: hidden !important;
 }
 
-.sf-region.sf-main [data-role="tmr.preview-card"] > .sf-card-body {
-	display: flex;
-	flex-direction: column;
-	flex: 1 1 0;
-	min-height: 0;
+[data-role="tmr.main"] > [data-role="tmr.body"] > .sf-split-box {
+	flex: 1 1 0px !important;
+	min-height: 0px !important;
+	overflow: hidden !important;
 }
 
-.sf-region.sf-main [data-role="tmr.preview-scroll"] {
-	flex: 1 1 0;
-	min-height: 0;
+[data-role="tmr.main"] > [data-role="tmr.body"] .sf-split-pane {
+	min-height: 0px !important;
+}
+
+[data-role="tmr.main"] > [data-role="tmr.body"] .sf-split-body {
+	min-height: 0px !important;
+}
+
+[data-role="tmr.main"] [data-role="tmr.preview-pane"] {
+	display: flex !important;
+	flex-direction: column !important;
+	flex-grow: 1 !important;
+	flex-shrink: 1 !important;
+	flex-basis: 0px !important;
+	min-height: 0px !important;
+}
+
+[data-role="tmr.main"] [data-role="tmr.preview-scroll"] {
+	flex-grow: 1 !important;
+	flex-shrink: 1 !important;
+	flex-basis: 0px !important;
+	min-height: 0px !important;
+}
+
+[data-role="tmr.main"] [data-role="tmr.preview-scroll"] > .sf-scroll-view {
+	flex-grow: 1 !important;
+	flex-shrink: 1 !important;
+	flex-basis: 0px !important;
+	height: 0px !important;
+	min-height: 0px !important;
+	overflow-y: auto !important;
+}
+
+[data-role="tmr.main"] [data-role="tmr.preview-scroll"] > .sf-scroll-view > * {
+	flex-shrink: 0 !important;
 }

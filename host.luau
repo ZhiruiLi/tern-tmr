@@ -3244,90 +3244,88 @@ local function build_diff_pane(state, ui)
 		local repo = find_repo(state, diff.repo_id or "")
 		local rel = diff.path or ""
 		local head_spans = { ui.span(rel, "strong") }
-		local meta_parts = {}
 		if repo then
-			table.insert(meta_parts, repo.name)
+			table.insert(head_spans, ui.span("  " .. repo.name, "muted"))
 		end
 		if diff.scope == "branch" then
-			table.insert(meta_parts, "branch")
+			table.insert(head_spans, ui.span("  branch", "muted"))
 		end
-		local body = {
-			ui.node("row", { key = "diff-controls", gap = "sm", align = "center" }, {
-				ui.button("Inline", {
-					size = "sm",
-					on = mode == "inline",
-					actions = { click = "diff-mode=inline" },
-				}),
-				ui.button("Split", {
-					size = "sm",
-					on = mode == "split",
-					actions = { click = "diff-mode=split" },
-				}),
-				ui.button("Source", {
-					size = "sm",
-					on = mode == "source",
-					actions = { click = "diff-mode=source" },
-				}),
-				ui.button("Open file", {
-					size = "sm",
-					actions = { click = "open-file" },
-				}),
-				ui.button("Close", {
-					size = "sm",
-					title = "Close preview",
-					actions = { click = "diff-close" },
-				}),
-			}),
-		}
+		local content = {}
 		if mode == "source" then
 			if diff.loading then
-				table.insert(body, ui.text({ ui.span("Reading file...", "muted") }))
+				table.insert(content, ui.text({ ui.span("Reading file...", "muted") }))
 			elseif diff.source_error and diff.source_error ~= "" then
-				table.insert(body, ui.text({ ui.span(diff.source_error, "muted") }))
+				table.insert(content, ui.text({ ui.span(diff.source_error, "muted") }))
 			elseif diff.source and diff.source ~= "" then
 				local lang = string.match(rel, "%.([%w_]+)$")
-				table.insert(body, ui.node("code", {
+				table.insert(content, ui.node("code", {
 					key = "diff-source",
 					text = diff.source,
 					lang = lang,
 					numbers = true,
 				}))
 			else
-				table.insert(body, ui.text({ ui.span("No source available.", "muted") }))
+				table.insert(content, ui.text({ ui.span("No source available.", "muted") }))
 			end
 		elseif diff.loading then
-			table.insert(body, ui.text({ ui.span("Reading diff...", "muted") }))
+			table.insert(content, ui.text({ ui.span("Reading diff...", "muted") }))
 		elseif diff.error and diff.error ~= "" then
-			table.insert(body, ui.text({ ui.span(diff.error, "error") }))
+			table.insert(content, ui.text({ ui.span(diff.error, "error") }))
 		elseif diff.patch and diff.patch ~= "" then
-			table.insert(body, ui.node("diff", {
+			table.insert(content, ui.node("diff", {
 				key = "diff-preview",
 				text = diff.patch,
 				path = rel,
 				mode = mode == "split" and "split" or "unified",
 			}))
 		else
-			table.insert(body, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
+			table.insert(content, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
 		end
+		local controls = ui.node("row", { key = "diff-controls", gap = "sm", align = "center", wrap = true }, {
+			ui.button("Inline", {
+				size = "sm",
+				on = mode == "inline",
+				actions = { click = "diff-mode=inline" },
+			}),
+			ui.button("Split", {
+				size = "sm",
+				on = mode == "split",
+				actions = { click = "diff-mode=split" },
+			}),
+			ui.button("Source", {
+				size = "sm",
+				on = mode == "source",
+				actions = { click = "diff-mode=source" },
+			}),
+			ui.button("Open file", {
+				size = "sm",
+				actions = { click = "open-file" },
+			}),
+			ui.button("Close", {
+				size = "sm",
+				title = "Close preview",
+				actions = { click = "diff-close" },
+			}),
+		})
 		local scroll = ui.node("scroll", {
 			key = "diff-scroll",
 			role = "tmr.preview-scroll",
 			grow = 1,
 			min = { h = 0 },
 			variant = "bar",
-			bar = "auto",
-		}, body)
-		local card = ui.card(head_spans, { scroll }, {
-			meta = table.concat(meta_parts, " / "),
-			role = "tmr.preview-card",
-		})
+			bar = "always",
+		}, content)
 		return ui.node("col", {
 			key = "diff-pane",
 			role = "tmr.preview-pane",
 			grow = 1,
 			min = { h = 0 },
 			gap = "sm",
-		}, { card })
+		}, {
+			ui.text(head_spans),
+			controls,
+			scroll,
+		})
 	end
 
 	if state.mode == "tmr" and (state.selected == "all-changes" or state.selected == "branch-changes") then
@@ -3661,6 +3659,7 @@ local function build_view(state, cx)
 	end
 	table.insert(children, ui.node("row", {
 		key = "head",
+		role = "tmr.head",
 		gap = "md",
 		align = "center",
 		justify = "between",
@@ -3692,9 +3691,9 @@ local function build_view(state, cx)
 			sizes = { 0.24, 0.36, 0.40 },
 			min = { "18ch", "24ch", "28ch" },
 		}, {
-			ui.col({ sidebar }),
-			ui.col({ files_pane }),
-			ui.col({ diff_pane }),
+			sidebar,
+			files_pane,
+			diff_pane,
 		}))
 	end
 
@@ -3739,7 +3738,7 @@ local function build_view(state, cx)
 	end
 	local dock = ui.col({ legend })
 	return {
-		main = ui.node("col", { gap = "md" }, children),
+		main = ui.node("col", { role = "tmr.main", gap = "md" }, children),
 		dock = dock,
 	}
 end
