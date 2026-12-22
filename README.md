@@ -5,7 +5,7 @@ Tern counterpart of the `tmr` mod in [herdr-tmr](https://github.com/ZhiruiLi/her
 focused on TMR itself: files are opened and diffs are shown with Tern's native
 features.
 
-## Status (M1 read-only workspace)
+## Status (M2 update / rebase / branches)
 
 - Tern block `tmr` (kind `tern-tmr.tmr`): finds the nearest `tmr.yml` upward
   from the launch directory and shows the repositories (TMR mode). Without a
@@ -25,13 +25,24 @@ features.
     ref) or its upstream, without fetching.
   - Selecting a file loads its patch into Tern's native diff node; clicking a
     file path opens it in Tern's default file block.
-  - **Git block** button / `open-git`: opens the selected Git repository in
-    Tern's native Git block (graph, staged diffs, commit forms, etc.).
+  - **Git block** / `open-git`: opens the selected Git repository in Tern's
+    native Git block (graph, staged diffs, commit forms, etc.).
+- Update, rebase and branch switching:
+  - **Update** / **Update all** / **Update in scope**: Git fetch + fast-forward
+    the current upstream, SVN update without externals, nested TMR checkout
+    protection, per-repository progress and result report.
+  - **Rebase** / **Rebase all** / **Rebase in scope**: same configured branch
+    updates, other branches fetch the configured branch and rebase onto it
+    (or onto their own upstream without a manifest), dirty/detached checkouts
+    skipped, conflicts stop with continue/abort guidance.
+  - **Branches...**: filter and select local or remote-tracking branches;
+    switching a remote-tracking branch creates its local tracking branch.
+  - Results are shown in an in-panel report with each repository's state and
+    detail.
 - `tmr` CLI for scripted control through JSON request/response queues in the
   Tern plugin data directory.
 
-Planned: update, rebase, branch switching, history handoff/polish, and
-optional shell integration for the CLI.
+Planned: history handoff/polish and optional shell integration for the CLI.
 
 ## Install (development)
 
@@ -48,9 +59,9 @@ The CLI needs Node.js:
 
 ```sh
 tmr open [<dir>]          # open or focus the TMR panel beside the focused pane
-tmr state                 # JSON snapshot: repos, current files, selection, diff meta
+tmr state                 # JSON snapshot: repos, files, selection, diff, report
 tmr refresh               # re-read workspace + repository status
-tmr wait                  # wait for the current scan/branch load to finish
+tmr wait                  # wait for scans, branch loads or operations to finish
 tmr scope all|current     # repository scope (TMR mode)
 tmr select <target>       # all-changes, branch-changes, or a repo (name/path/index)
 tmr changes working|branch
@@ -58,6 +69,13 @@ tmr changes working|branch
 tmr diff <path>           # select a file and return its native diff patch
 tmr open-file <path>      # open a file in Tern's default file block
 tmr open-git [<repo>]     # open a repository in Tern's native Git block
+tmr update [<repo>|all|scope]
+                          # update Git/SVN checkouts (no target = current scope)
+tmr rebase [<repo>|all|scope]
+                          # rebase Git checkouts (no target = current scope)
+tmr branches [<repo>]     # list local and remote-tracking branches
+tmr switch <branch> [<repo>]
+                          # switch to a local branch or track a remote one
 tmr ping                  # check that the host half is listening
 ```
 
@@ -73,6 +91,8 @@ node bin/tmr.mjs wait
 node bin/tmr.mjs state
 node bin/tmr.mjs diff path/to/file.txt
 node bin/tmr.mjs open-git my-repo
+node bin/tmr.mjs update my-repo
+node bin/tmr.mjs rebase my-repo
 ```
 
 ### How the CLI reaches Tern

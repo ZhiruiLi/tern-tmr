@@ -6,6 +6,7 @@
 local util = require("./lib/util")
 local manifest = require("./lib/manifest")
 local scan = require("./lib/scan")
+local ops = require("./lib/ops")
 
 local PLUGIN_ID = "tern-tmr"
 local VERSION = "0.1.0"
@@ -19,6 +20,7 @@ local GIT_URL_PREFIX = "tern-tmr://git?root="
 -- { pane, state, cx, alive, initialized, generation, scan_job, branch_job,
 --   diff_seq, waiters, diff_waiters }
 local blocks = {}
+local active_writes = {} -- write key -> pane id
 
 local function mode_label(mode)
 	if mode == "tmr" then
@@ -64,6 +66,62 @@ local function run_argv(argv, opts, cb)
 	if not ok then
 		deliver({ status = -1, stdout = "", stderr = tostring(err), timed_out = false })
 	end
+end
+
+-- Runs body(run_co) inside a coroutine. run_co(argv, opts) starts a Tern
+-- process and yields until it exits, returning its ProcessResult so linear
+-- command sequences read like ordinary synchronous code.
+local function spawn_coroutine(body, on_error)
+	local co
+	local function resume(...)
+		local ok, err = coroutine.resume(co, ...)
+		if not ok then
+			if on_error then
+				pcall(on_error, tostring(err))
+			else
+				tern.log.warn("tern-tmr: coroutine failed: " .. tostring(err))
+			end
+		end
+	end
+	local function run_co(argv, opts)
+		local result = nil
+		local done = false
+		local inside = true
+		run_argv(argv, opts, function(r)
+			if done then
+				return
+			end
+			result = r
+			done = true
+			if not inside then
+				resume(r)
+			end
+		end)
+		inside = false
+		if done then
+			return result
+		end
+		return coroutine.yield()
+	end
+	co = coroutine.create(function()
+		body(run_co)
+	end)
+	local ok, err = coroutine.resume(co)
+	if not ok then
+		if on_error then
+			pcall(on_error, tostring(err))
+		else
+			tern.log.warn("tern-tmr: coroutine failed: " .. tostring(err))
+		end
+	end
+end
+
+local function write_key(state)
+	if state.manifest_path ~= "" then
+		return "tmr:" .. util.path_key(state.manifest_path)
+	end
+	local root = state.workspace_root ~= "" and state.workspace_root or state.workspace
+	return tostring(state.mode or "git") .. ":" .. util.path_key(root)
 end
 
 local function git_argv(flags, extra)
@@ -279,6 +337,48 @@ local function make_snapshot(state, with_patch)
 		table.insert(files, file_snapshot(entry))
 	end
 
+	local report_info = nil
+	if state.report then
+		local report_rows = {}
+		for _, row in ipairs(state.report.rows or {}) do
+			table.insert(report_rows, {
+				root = row.root or "",
+				label = row.label or "",
+				state = row.state or "",
+				detail = row.detail or "",
+			})
+		end
+		report_info = {
+			kind = state.report.kind or "update",
+			running = state.report.running == true,
+			total = state.report.total or 0,
+			error = state.report.error or "",
+			rows = tern.json.array(report_rows),
+		}
+	end
+
+	local picker_info = nil
+	if state.branch_picker then
+		local picker = state.branch_picker
+		local selected_branch = nil
+		for _, branch in ipairs(picker.branches or {}) do
+			if branch.ref == picker.selected_ref then
+				selected_branch = branch.name
+				break
+			end
+		end
+		picker_info = {
+			repo_id = picker.repo_id or "",
+			loading = picker.loading == true,
+			error = picker.error or "",
+			switching = picker.switching == true,
+			switch_error = picker.switch_error or "",
+			query = picker.query or "",
+			selected = selected_branch,
+			branch_count = picker.branches and #picker.branches or 0,
+		}
+	end
+
 	local selected_repo = nil
 	if state.selected ~= "all-changes" and state.selected ~= "branch-changes" then
 		local repo = find_repo(state, state.selected)
@@ -311,12 +411,16 @@ local function make_snapshot(state, with_patch)
 		focus = state.focus,
 		scanning = state.scanning == true,
 		branch_loading = state.branch_loading == true,
-		busy = state.scanning == true or state.branch_loading == true,
+		busy = state.scanning == true or state.branch_loading == true or state.operation_running == true,
 		error = state.error or "",
 		repos = tern.json.array(repos),
 		files = tern.json.array(files),
 		file_selected = state.file_selected,
 		diff = diff_meta(state.diff, with_patch),
+		operation_running = state.operation_running == true,
+		show_report = state.show_report == true,
+		report = report_info,
+		branch_picker = picker_info,
 	}
 end
 
@@ -348,21 +452,47 @@ local function request_render(rec)
 end
 
 local function resolve_waiters(rec)
-	if rec.state.scanning or rec.state.branch_loading then
+	local state = rec.state
+	if state.scanning or state.branch_loading or state.operation_running then
 		return
 	end
 	local waiters = rec.waiters
 	rec.waiters = {}
-	if #waiters == 0 then
+	if #waiters > 0 then
+		local snap = make_snapshot(state, false)
+		for _, ev in ipairs(waiters) do
+			local ok, err = pcall(function()
+				ev:reply(snap)
+			end)
+			if not ok then
+				tern.log.warn("tern-tmr: waiter reply failed: " .. tostring(err))
+			end
+		end
+	end
+	local op_waiters = rec.op_waiters
+	rec.op_waiters = {}
+	if #op_waiters == 0 then
 		return
 	end
-	local snap = make_snapshot(rec.state, false)
-	for _, ev in ipairs(waiters) do
+	local last_switch = rec.last_switch_result
+	for _, waiter in ipairs(op_waiters) do
 		local ok, err = pcall(function()
-			ev:reply(snap)
+			if waiter.kind == "switch" then
+				if last_switch and not last_switch.ok then
+					waiter.ev:reply({ ok = false, error = last_switch.error or "branch switch failed" })
+				else
+					local snap = make_snapshot(state, false)
+					snap.switched = true
+					snap.branch = last_switch and last_switch.name or ""
+					snap.repo_id = last_switch and last_switch.repo_id or ""
+					waiter.ev:reply(snap)
+				end
+			else
+				waiter.ev:reply(make_snapshot(state, false))
+			end
 		end)
 		if not ok then
-			tern.log.warn("tern-tmr: waiter reply failed: " .. tostring(err))
+			tern.log.warn("tern-tmr: operation waiter reply failed: " .. tostring(err))
 		end
 	end
 end
@@ -511,6 +641,9 @@ local function set_scope(rec, value)
 	local state = rec.state
 	if state.mode ~= "tmr" then
 		return false, "scope is only available for TMR workspaces"
+	end
+	if state.operation_running then
+		return false, "workspace is busy"
 	end
 	if state.scope == value then
 		return true
@@ -1863,6 +1996,486 @@ local function start_discovery(rec)
 	end)
 end
 
+-- Write operations (update / rebase / branches) -----------------------------
+
+local function prepare_write_repos(rec)
+	local state = rec.state
+	if state.mode == "tmr" then
+		local path = state.manifest_path
+		if path == "" then
+			error("The TMR manifest is missing.", 0)
+		end
+		local ok, text = pcall(tern.fs.read, path, 4 * 1024 * 1024)
+		if not ok then
+			error("The TMR manifest is missing.", 0)
+		end
+		local directory = state.workspace_root ~= "" and state.workspace_root or util.parent_path(path) or ""
+		local repos = manifest.read_projects(directory, text)
+		return repos, true
+	end
+	local repos = {}
+	for _, repo in ipairs(state.repos) do
+		table.insert(repos, {
+			id = repo.id,
+			label = repo.label,
+			name = repo.name,
+			root = repo.root,
+			kind = repo.kind,
+			expected_branch = repo.expected_branch or "",
+			revision = "",
+		})
+	end
+	return repos, false
+end
+
+local function repos_in_directory(repos, directory)
+	local out = {}
+	for _, repo in ipairs(repos) do
+		if util.path_within(repo.root, directory) then
+			table.insert(out, repo)
+		end
+	end
+	return out
+end
+
+local function resolve_write_targets(state, repos, is_tmr, target)
+	local wanted = type(target) == "string" and util.trim(target) or ""
+	if wanted == "" or wanted == "scope" then
+		if is_tmr and state.scope == "current" then
+			return repos_in_directory(repos, state.workspace)
+		end
+		return repos
+	end
+	if wanted == "all" then
+		return repos
+	end
+	local matched = nil
+	for _, repo in ipairs(repos) do
+		if repo.id == wanted or repo.label == wanted or repo.name == wanted then
+			matched = repo
+			break
+		end
+	end
+	if not matched then
+		local lowered = string.lower(wanted)
+		for _, repo in ipairs(repos) do
+			if string.lower(repo.name) == lowered or string.lower(repo.label) == lowered or util.path_key(repo.root) == util.path_key(wanted) then
+				matched = repo
+				break
+			end
+		end
+	end
+	if not matched then
+		local index = tonumber(wanted)
+		if index and index >= 1 and index <= #repos and math.floor(index) == index then
+			matched = repos[index]
+		end
+	end
+	if not matched then
+		error("unknown repository: " .. wanted, 0)
+	end
+	return { matched }
+end
+
+local function start_operation(rec, kind, target, ev)
+	local state = rec.state
+	if state.mode == "files" or state.mode == "loading" or state.mode == "error" then
+		return false, "Updates need a TMR or Git workspace"
+	end
+	if state.scanning then
+		return false, "workspace is still loading"
+	end
+	if state.operation_running then
+		return false, "workspace is busy"
+	end
+	local key = write_key(state)
+	if active_writes[key] ~= nil then
+		return false, "workspace is busy"
+	end
+	local ok_prepare, repos_or_err, is_tmr = pcall(prepare_write_repos, rec)
+	if not ok_prepare then
+		return false, tostring(repos_or_err)
+	end
+	local repos = repos_or_err
+	local ok_targets, targets_or_err = pcall(resolve_write_targets, state, repos, is_tmr, target)
+	if not ok_targets then
+		return false, tostring(targets_or_err)
+	end
+	local targets = targets_or_err
+	if #targets == 0 then
+		if is_tmr and state.scope == "current" then
+			return false, "No TMR repositories in the current directory."
+		end
+		return false, "No repositories in tmr.yml."
+	end
+
+	local report = {
+		kind = kind,
+		running = true,
+		rows = {},
+		total = #targets,
+		error = "",
+	}
+	state.report = report
+	state.show_report = true
+	state.branch_picker = nil
+	state.operation_running = true
+	active_writes[key] = rec.pane
+	if ev then
+		table.insert(rec.op_waiters, { ev = ev, kind = kind })
+	end
+	request_render(rec)
+
+	spawn_coroutine(function(run_co)
+		local running_label = kind == "update" and "Updating..." or "Rebasing..."
+		for _, target_repo in ipairs(targets) do
+			if not rec.alive then
+				return
+			end
+			local row = {
+				root = target_repo.root,
+				label = target_repo.label or target_repo.name or target_repo.root,
+				state = running_label,
+				detail = "",
+			}
+			table.insert(report.rows, row)
+			request_render(rec)
+			local ok_run, outcome = pcall(function()
+				if kind == "update" then
+					return ops.update_repository(run_co, target_repo, repos)
+				end
+				return ops.rebase_repository(run_co, target_repo, repos)
+			end)
+			if not rec.alive then
+				return
+			end
+			if ok_run and type(outcome) == "table" then
+				row.state = outcome.state or "Completed"
+				row.detail = outcome.detail or ""
+			else
+				row.state = "Failed"
+				row.detail = tostring(outcome)
+			end
+			request_render(rec)
+		end
+		if not rec.alive then
+			return
+		end
+		report.running = false
+		state.operation_running = false
+		if active_writes[key] == rec.pane then
+			active_writes[key] = nil
+		end
+		request_render(rec)
+		start_scan(rec)
+	end, function(err)
+		if not rec.alive then
+			return
+		end
+		report.error = tostring(err)
+		report.running = false
+		state.operation_running = false
+		if active_writes[key] == rec.pane then
+			active_writes[key] = nil
+		end
+		request_render(rec)
+		resolve_waiters(rec)
+	end)
+	return true
+end
+
+local function picker_matches(picker)
+	local query = string.lower(util.trim(picker.query or ""))
+	local out = {}
+	for _, branch in ipairs(picker.branches or {}) do
+		if query == "" or string.find(string.lower(branch.name or ""), query, 1, true) then
+			table.insert(out, branch)
+		end
+	end
+	return out
+end
+
+local function picker_selected_branch(picker)
+	for _, branch in ipairs(picker.branches or {}) do
+		if branch.ref == picker.selected_ref then
+			return branch
+		end
+	end
+	return nil
+end
+
+local function ensure_picker_selection(picker)
+	if picker.selected_ref and picker_selected_branch(picker) then
+		local matches = picker_matches(picker)
+		for _, branch in ipairs(matches) do
+			if branch.ref == picker.selected_ref then
+				return
+			end
+		end
+	end
+	picker.selected_ref = nil
+	for _, branch in ipairs(picker_matches(picker)) do
+		if not branch.current then
+			picker.selected_ref = branch.ref
+			return
+		end
+	end
+end
+
+local function move_branch_selection(picker, delta)
+	local matches = picker_matches(picker)
+	if #matches == 0 then
+		return false
+	end
+	local current = 0
+	for i, branch in ipairs(matches) do
+		if branch.ref == picker.selected_ref then
+			current = i
+			break
+		end
+	end
+	local step = delta > 0 and 1 or -1
+	local index = current
+	while true do
+		if index == 0 then
+			index = delta > 0 and 1 or #matches
+		else
+			index = index + step
+		end
+		if index < 1 or index > #matches then
+			return false
+		end
+		if not matches[index].current then
+			break
+		end
+	end
+	if matches[index].ref == picker.selected_ref then
+		return false
+	end
+	picker.selected_ref = matches[index].ref
+	return true
+end
+
+local function fetch_branches_async(rec, repo, cb)
+	spawn_coroutine(function(run_co)
+		local ok, result = pcall(ops.git_branches, run_co, repo)
+		if not rec.alive then
+			return
+		end
+		cb(ok, result)
+	end, function(err)
+		if rec.alive then
+			cb(false, tostring(err))
+		end
+	end)
+end
+
+local function open_branch_picker(rec, repo_id)
+	local state = rec.state
+	if state.scanning then
+		return false, "workspace is still loading"
+	end
+	if state.operation_running then
+		return false, "workspace is busy"
+	end
+	local repo = find_repo(state, repo_id)
+	if not repo then
+		return false, "unknown repository: " .. tostring(repo_id)
+	end
+	if repo.kind ~= "git" then
+		return false, "Branches need a Git checkout"
+	end
+	if repo.error and repo.error ~= "" then
+		return false, repo.error
+	end
+	local picker = {
+		repo_id = repo.id,
+		loading = true,
+		error = "",
+		branches = {},
+		query = "",
+		selected_ref = nil,
+		switching = false,
+		switch_error = "",
+	}
+	state.branch_picker = picker
+	state.show_report = false
+	request_render(rec)
+	fetch_branches_async(rec, repo, function(ok, result)
+		if not rec.alive or state.branch_picker ~= picker then
+			return
+		end
+		picker.loading = false
+		if ok then
+			picker.branches = result or {}
+			ensure_picker_selection(picker)
+		else
+			picker.error = tostring(result)
+		end
+		request_render(rec)
+	end)
+	return true
+end
+
+local function perform_switch(rec, repo, branch, ev)
+	local state = rec.state
+	if state.scanning then
+		return false, "workspace is still loading"
+	end
+	if state.operation_running then
+		return false, "workspace is busy"
+	end
+	if repo.kind ~= "git" then
+		return false, "Branch switching requires a Git checkout"
+	end
+	local key = write_key(state)
+	if active_writes[key] ~= nil then
+		return false, "workspace is busy"
+	end
+	state.operation_running = true
+	active_writes[key] = rec.pane
+	rec.last_switch_result = nil
+	local picker = state.branch_picker
+	if picker and picker.repo_id == repo.id then
+		picker.switching = true
+		picker.switch_error = ""
+	end
+	if ev then
+		table.insert(rec.op_waiters, { ev = ev, kind = "switch" })
+	end
+	request_render(rec)
+
+	local protection_repos = state.repos
+	local display_name = branch.name or ""
+	if branch.remote then
+		display_name = string.match(display_name, "^[^/]+/(.+)$") or display_name
+	end
+	spawn_coroutine(function(run_co)
+		local ok, result = pcall(ops.switch_git_branch, run_co, repo, branch, protection_repos)
+		if not rec.alive then
+			return
+		end
+		state.operation_running = false
+		if active_writes[key] == rec.pane then
+			active_writes[key] = nil
+		end
+		rec.last_switch_result = {
+			ok = ok,
+			error = ok and "" or tostring(result),
+			repo_id = repo.id,
+			name = display_name,
+			ref = branch.ref or "",
+		}
+		if ok then
+			state.branch_picker = nil
+			state.selected = repo.id
+			state.file_selected = nil
+			state.diff = nil
+			rec.diff_seq = rec.diff_seq + 1
+			request_render(rec)
+			start_scan(rec)
+		else
+			local error_text = tostring(result)
+			if picker and state.branch_picker == picker then
+				picker.switching = false
+				picker.switch_error = error_text
+			end
+			request_render(rec)
+			resolve_waiters(rec)
+		end
+	end, function(err)
+		if not rec.alive then
+			return
+		end
+		state.operation_running = false
+		if active_writes[key] == rec.pane then
+			active_writes[key] = nil
+		end
+		rec.last_switch_result = {
+			ok = false,
+			error = tostring(err),
+			repo_id = repo.id,
+			name = display_name,
+			ref = branch.ref or "",
+		}
+		if picker and state.branch_picker == picker then
+			picker.switching = false
+			picker.switch_error = tostring(err)
+		end
+		request_render(rec)
+		resolve_waiters(rec)
+	end)
+	return true
+end
+
+local function switch_selected_branch(rec)
+	local state = rec.state
+	local picker = state.branch_picker
+	if not picker then
+		return false
+	end
+	if picker.loading or picker.switching then
+		return false
+	end
+	local branch = picker_selected_branch(picker)
+	if not branch then
+		picker.switch_error = "Select a branch first."
+		request_render(rec)
+		return false
+	end
+	if branch.current then
+		return false
+	end
+	local repo = find_repo(state, picker.repo_id)
+	if not repo then
+		picker.switch_error = "The repository is gone."
+		request_render(rec)
+		return false
+	end
+	if repo.error and repo.error ~= "" then
+		picker.switch_error = repo.error
+		request_render(rec)
+		return false
+	end
+	local ok, err = perform_switch(rec, repo, branch, nil)
+	if not ok then
+		picker.switch_error = err or "could not switch branch"
+		request_render(rec)
+	end
+	return ok == true
+end
+
+local function find_branch_in_list(branches, wanted)
+	if type(wanted) ~= "string" or wanted == "" then
+		return nil
+	end
+	for _, branch in ipairs(branches) do
+		if not branch.remote and (branch.name == wanted or branch.ref == wanted) then
+			return branch
+		end
+	end
+	for _, branch in ipairs(branches) do
+		if branch.name == wanted or branch.ref == wanted then
+			return branch
+		end
+	end
+	local lowered = string.lower(wanted)
+	for _, branch in ipairs(branches) do
+		if string.lower(branch.name) == lowered or string.lower(branch.ref) == lowered then
+			return branch
+		end
+	end
+	for _, branch in ipairs(branches) do
+		if branch.remote then
+			local short = string.match(branch.name or "", "^[^/]+/(.+)$")
+			if short and (short == wanted or string.lower(short) == lowered) then
+				return branch
+			end
+		end
+	end
+	return nil
+end
+
 -- Commands ------------------------------------------------------------------
 
 local function dispatch(rec, cmd, args, ev)
@@ -1872,12 +2485,15 @@ local function dispatch(rec, cmd, args, ev)
 	elseif cmd == "state" then
 		return make_snapshot(state, false)
 	elseif cmd == "wait" then
-		if state.scanning or state.branch_loading then
+		if state.scanning or state.branch_loading or state.operation_running then
 			table.insert(rec.waiters, ev)
 			return nil
 		end
 		return make_snapshot(state, false)
 	elseif cmd == "refresh" then
+		if state.operation_running then
+			return { ok = false, error = "workspace is busy" }
+		end
 		table.insert(rec.waiters, ev)
 		start_discovery(rec)
 		return nil
@@ -1935,6 +2551,90 @@ local function dispatch(rec, cmd, args, ev)
 		local snap = make_snapshot(state, false)
 		snap.opened_git = true
 		return snap
+	elseif cmd == "update" or cmd == "rebase" then
+		local started, start_err = start_operation(rec, cmd, args[1] ~= nil and tostring(args[1]) or nil, ev)
+		if not started then
+			return { ok = false, error = start_err or "cannot start operation" }
+		end
+		return nil
+	elseif cmd == "branches" then
+		local repo, err = resolve_repo_by_target(state, args[1] ~= nil and tostring(args[1]) or nil)
+		if not repo then
+			return { ok = false, error = err or "no repository" }
+		end
+		if repo.kind ~= "git" then
+			return { ok = false, error = "branches need a Git checkout" }
+		end
+		fetch_branches_async(rec, repo, function(ok, branches)
+			local payload
+			if not ok then
+				payload = { ok = false, error = tostring(branches) }
+			else
+				local list = {}
+				for _, branch in ipairs(branches or {}) do
+					table.insert(list, {
+						name = branch.name or "",
+						ref = branch.ref or "",
+						remote = branch.remote == true,
+						current = branch.current == true,
+					})
+				end
+				payload = { ok = true, repo = repo.id, branches = tern.json.array(list) }
+			end
+			local reply_ok, reply_err = pcall(function()
+				ev:reply(payload)
+			end)
+			if not reply_ok then
+				tern.log.warn("tern-tmr: branches reply failed: " .. tostring(reply_err))
+			end
+		end)
+		return nil
+	elseif cmd == "switch" then
+		local wanted = tostring(args[1] or "")
+		if wanted == "" then
+			return { ok = false, error = "switch expects a branch name" }
+		end
+		local repo, err = resolve_repo_by_target(state, args[2] ~= nil and tostring(args[2]) or nil)
+		if not repo then
+			return { ok = false, error = err or "no repository" }
+		end
+		if repo.kind ~= "git" then
+			return { ok = false, error = "Branch switching requires a Git checkout" }
+		end
+		if state.scanning then
+			return { ok = false, error = "workspace is still loading" }
+		end
+		if state.operation_running then
+			return { ok = false, error = "workspace is busy" }
+		end
+		fetch_branches_async(rec, repo, function(ok, branches)
+			if not ok then
+				pcall(function()
+					ev:reply({ ok = false, error = tostring(branches) })
+				end)
+				return
+			end
+			local branch = find_branch_in_list(branches or {}, wanted)
+			if not branch then
+				pcall(function()
+					ev:reply({ ok = false, error = "unknown branch: " .. wanted })
+				end)
+				return
+			end
+			if branch.current then
+				pcall(function()
+					ev:reply({ ok = false, error = "branch is already current: " .. tostring(branch.name) })
+				end)
+				return
+			end
+			local started, start_err = perform_switch(rec, repo, branch, ev)
+			if not started then
+				pcall(function()
+					ev:reply({ ok = false, error = start_err or "could not switch branch" })
+				end)
+			end
+		end)
+		return nil
 	end
 	return { ok = false, error = "unknown command: " .. tostring(cmd) }
 end
@@ -2142,9 +2842,10 @@ local function build_files_pane(state, ui, entries)
 					on = state.file_scope == "branch",
 					actions = { click = "file-scope=branch" },
 				}),
-				ui.button("Git block", {
+				ui.button("Branches...", {
 					size = "sm",
-					actions = { click = "open-git" },
+					disabled = state.scanning == true or state.operation_running == true,
+					actions = { click = "branches-open" },
 				}),
 			}
 		else
@@ -2264,11 +2965,38 @@ local function build_repo_detail_card(state, repo, ui)
 		}))
 	end
 	table.insert(children, ui.text({ ui.span("Select a file to view its diff. Click a file path to open it in Tern.", "muted") }))
+	local busy = state.scanning == true or state.operation_running == true
 	if repo.kind == "git" then
 		table.insert(children, ui.row({
-			ui.button("Open in Git block", {
+			ui.button("Git block", {
 				size = "sm",
 				actions = { click = "open-git" },
+			}),
+			ui.button("Branches...", {
+				size = "sm",
+				disabled = busy or (repo.error and repo.error ~= "" and true or false),
+				actions = { click = "branches-open" },
+			}),
+			ui.button("Update", {
+				size = "sm",
+				busy = state.report and state.report.running and state.report.kind == "update" or false,
+				disabled = busy,
+				actions = { click = "repo-update" },
+			}),
+			ui.button("Rebase", {
+				size = "sm",
+				busy = state.report and state.report.running and state.report.kind == "rebase" or false,
+				disabled = busy,
+				actions = { click = "repo-rebase" },
+			}),
+		}))
+	elseif repo.kind == "svn" then
+		table.insert(children, ui.row({
+			ui.button("Update", {
+				size = "sm",
+				busy = state.report and state.report.running and state.report.kind == "update" or false,
+				disabled = busy,
+				actions = { click = "repo-update" },
 			}),
 		}))
 	end
@@ -2335,6 +3063,240 @@ local function build_diff_pane(state, ui)
 	})
 end
 
+local function build_report_pane(state, ui)
+	local report = state.report
+	local run_label = report.kind == "rebase" and "Rebase" or "Update"
+	local finished = 0
+	local issues = 0
+	for _, row in ipairs(report.rows or {}) do
+		local row_state = row.state or ""
+		if row_state ~= "Updating..." and row_state ~= "Rebasing..." then
+			finished = finished + 1
+			if row_state == "Failed" or row_state == "Conflicts" or row_state == "Skipped" then
+				issues = issues + 1
+			end
+		end
+	end
+	local summary
+	if report.running then
+		summary = (report.kind == "rebase" and "Rebasing repositories" or "Updating repositories")
+			.. " - " .. tostring(finished) .. " / " .. tostring(report.total or 0)
+	else
+		summary = run_label .. " results - " .. tostring(finished) .. " processed"
+		if issues > 0 then
+			summary = summary .. " - " .. tostring(issues) .. " need attention"
+		end
+	end
+
+	local header = ui.node("row", {
+		key = "report-head",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+	}, {
+		ui.text({ ui.span(summary, "strong") }),
+		ui.button("Close", {
+			size = "sm",
+			disabled = report.running == true,
+			actions = { click = "report-close" },
+		}),
+	})
+
+	local children = { header }
+	if report.running then
+		local fraction = (report.total or 0) > 0 and finished / report.total or nil
+		table.insert(children, ui.progress(fraction, summary))
+	end
+	if report.error and report.error ~= "" then
+		table.insert(children, ui.text({ ui.span(report.error, "error") }))
+	end
+
+	local cards = {}
+	for _, row in ipairs(report.rows or {}) do
+		local row_state = row.state or ""
+		local token = "success"
+		if row_state == "Failed" or row_state == "Conflicts" then
+			token = "error"
+		elseif row_state == "Skipped" then
+			token = "muted"
+		elseif row_state == "Updating..." or row_state == "Rebasing..." then
+			token = "warning"
+		end
+		local card_children = {}
+		local detail = row.detail or ""
+		if detail ~= "" then
+			for _, line in ipairs(util.lines(detail)) do
+				table.insert(card_children, ui.text(line ~= "" and line or " "))
+			end
+		end
+		table.insert(cards, ui.card({
+			ui.span(row.label or row.root or "", "strong"),
+			ui.span("  " .. row_state, token),
+		}, card_children))
+	end
+	local scroll = ui.node("scroll", { key = "report-scroll", grow = 1, gap = "sm" }, cards)
+	table.insert(children, scroll)
+	return ui.node("col", { key = "report-pane", grow = 1, gap = "sm" }, children)
+end
+
+local function build_branch_picker_pane(state, ui)
+	local picker = state.branch_picker
+	local repo = find_repo(state, picker.repo_id or "")
+	local repo_name = repo and repo.name or tostring(picker.repo_id or "")
+	local matches = picker_matches(picker)
+	local header = ui.node("row", {
+		key = "branches-head",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+	}, {
+		ui.text({ ui.span("Branches", "strong"), ui.span("  " .. repo_name, "muted") }),
+		ui.button("Close", {
+			size = "sm",
+			disabled = picker.switching == true,
+			actions = { click = "branch-close" },
+		}),
+	})
+
+	local filter_text
+	if picker.query and picker.query ~= "" then
+		filter_text = ui.text({ ui.span("Filter: ", "muted"), ui.span(picker.query, "mono") })
+	else
+		filter_text = ui.text({ ui.span("Type to filter; Up/Down select; Enter switches; Esc closes.", "muted") })
+	end
+
+	local rows = {}
+	for _, branch in ipairs(matches) do
+		local kind_label = branch.current and "Current" or (branch.remote and "Remote-tracking" or "Local")
+		local tone = branch.current and "accent" or "muted"
+		local name_cell = branch.current and { ui.span(branch.name, "strong") } or branch.name
+		table.insert(rows, {
+			id = "branch:" .. tostring(branch.ref or branch.name),
+			cells = {
+				name_cell,
+				{ ui.span(kind_label, tone) },
+			},
+			disabled = picker.switching == true,
+			title = branch.ref or branch.name,
+		})
+	end
+	local selected_row = picker.selected_ref and ("branch:" .. picker.selected_ref) or nil
+	local table_node = ui.table({
+		{ id = "name", head = "Branch", grow = 1, truncate = "middle" },
+		{ id = "kind", head = "Kind", priority = 1 },
+	}, rows, {
+		selectable = true,
+		selected = selected_row,
+		empty = picker.loading and "Reading branches..."
+			or ((picker.error and picker.error ~= "") and picker.error or "No matching branches."),
+	})
+
+	local selected_branch = picker_selected_branch(picker)
+	local footer_left = selected_branch
+		and ui.text({ ui.span(selected_branch.name, "mono") })
+		or ui.text({ ui.span("Select a branch", "muted") })
+	local switch_label = picker.switching and "Switching..."
+		or (selected_branch and selected_branch.remote and "Track and switch" or "Switch")
+	local switch_disabled = picker.loading == true
+		or picker.switching == true
+		or not selected_branch
+		or selected_branch.current == true
+		or state.scanning == true
+		or state.operation_running == true
+	local footer = ui.node("row", {
+		key = "branches-foot",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+	}, {
+		footer_left,
+		ui.button(switch_label, {
+			size = "sm",
+			busy = picker.switching == true,
+			disabled = switch_disabled,
+			actions = { click = "branch-switch" },
+		}),
+	})
+
+	local children = { header, filter_text }
+	if picker.error and picker.error ~= "" then
+		table.insert(children, ui.text({ ui.span(picker.error, "error") }))
+	end
+	local scroll = ui.node("scroll", { key = "branches-scroll", grow = 1 }, { table_node })
+	table.insert(children, scroll)
+	if picker.switch_error and picker.switch_error ~= "" then
+		table.insert(children, ui.text({ ui.span(picker.switch_error, "error") }))
+	end
+	table.insert(children, footer)
+	return ui.node("col", { key = "branch-picker", grow = 1, gap = "sm" }, children)
+end
+
+local function handle_branch_picker_key(rec, key)
+	local state = rec.state
+	local picker = state.branch_picker
+	if not picker then
+		return false
+	end
+	local name = key.name
+	if name == "escape" then
+		if picker.switching then
+			return false
+		end
+		state.branch_picker = nil
+		return true
+	elseif name == "up" then
+		if picker.switching then
+			return false
+		end
+		if move_branch_selection(picker, -1) then
+			picker.switch_error = ""
+			return true
+		end
+		return false
+	elseif name == "down" then
+		if picker.switching then
+			return false
+		end
+		if move_branch_selection(picker, 1) then
+			picker.switch_error = ""
+			return true
+		end
+		return false
+	elseif name == "enter" then
+		return switch_selected_branch(rec)
+	elseif name == "backspace" then
+		if picker.switching then
+			return false
+		end
+		local query = picker.query or ""
+		if query == "" then
+			return false
+		end
+		local index = #query
+		while index > 1 do
+			local byte = string.byte(query, index)
+			if byte and byte >= 128 and byte < 192 then
+				index = index - 1
+			else
+				break
+			end
+		end
+		picker.query = string.sub(query, 1, index - 1)
+		picker.switch_error = ""
+		ensure_picker_selection(picker)
+		return true
+	elseif key.text and #key.text > 0 and not key.ctrl and not key.alt and not key.meta then
+		if picker.switching then
+			return false
+		end
+		picker.query = (picker.query or "") .. key.text
+		picker.switch_error = ""
+		ensure_picker_selection(picker)
+		return true
+	end
+	return false
+end
+
 local function build_view(state, cx)
 	local ui = tern.ui
 	local children = {}
@@ -2349,23 +3311,60 @@ local function build_view(state, cx)
 		ui.badge(mode_label(state.mode), mode_tone(state.mode)),
 	})
 	local right_children = {}
+	local write_busy = state.scanning == true or state.operation_running == true
 	if state.mode == "tmr" then
 		table.insert(right_children, ui.button("All repositories", {
 			size = "sm",
 			on = state.scope ~= "current",
+			disabled = write_busy,
 			actions = { click = "scope=all" },
 		}))
 		table.insert(right_children, ui.button("Current directory", {
 			size = "sm",
 			on = state.scope == "current",
+			disabled = write_busy,
 			actions = { click = "scope=current" },
 		}))
 	end
 	table.insert(right_children, ui.button("Refresh", {
 		size = "sm",
 		busy = state.scanning == true or state.branch_loading == true,
+		disabled = state.operation_running == true,
 		actions = { click = "refresh" },
 	}))
+	if state.mode == "tmr" or state.mode == "git" then
+		local updating = state.report and state.report.running and state.report.kind == "update"
+		local rebasing = state.report and state.report.running and state.report.kind == "rebase"
+		local update_label = "Update"
+		local rebase_label = "Rebase"
+		if state.mode == "tmr" then
+			if state.scope == "current" then
+				update_label = "Update in scope"
+				rebase_label = "Rebase in scope"
+			else
+				update_label = "Update all"
+				rebase_label = "Rebase all"
+			end
+		end
+		if updating then
+			update_label = "Updating..."
+		end
+		if rebasing then
+			rebase_label = "Rebasing..."
+		end
+		table.insert(right_children, ui.button(update_label, {
+			size = "sm",
+			busy = updating == true,
+			disabled = write_busy,
+			actions = { click = "op=update" },
+		}))
+		table.insert(right_children, ui.button(rebase_label, {
+			size = "sm",
+			busy = rebasing == true,
+			disabled = write_busy,
+			actions = { click = "op=rebase" },
+		}))
+	end
 	table.insert(children, ui.node("row", {
 		key = "head",
 		gap = "md",
@@ -2383,6 +3382,10 @@ local function build_view(state, cx)
 			ui.text(state.error ~= "" and state.error or "unknown error"),
 			ui.text({ ui.span(meta_text, "muted mono") }),
 		}))
+	elseif state.show_report and state.report then
+		table.insert(children, build_report_pane(state, ui))
+	elseif state.branch_picker then
+		table.insert(children, build_branch_picker_pane(state, ui))
 	else
 		local entries = displayed_entries(state)
 		local sidebar = build_sidebar(state, ui)
@@ -2400,8 +3403,29 @@ local function build_view(state, cx)
 		}))
 	end
 
-	local dock = ui.col({
-		ui.row({
+	local legend
+	if state.branch_picker then
+		legend = ui.row({
+			ui.text({
+				ui.span("type", "key"),
+				" filter   ",
+				ui.span("up/down", "key"),
+				" select   ",
+				ui.span("enter", "key"),
+				" switch   ",
+				ui.span("esc", "key"),
+				" close",
+			}),
+		})
+	elseif state.show_report and state.report then
+		legend = ui.row({
+			ui.text({
+				ui.span("esc", "key"),
+				" close report",
+			}),
+		})
+	else
+		legend = ui.row({
 			ui.text({
 				ui.span("j/k", "key"),
 				" select   ",
@@ -2416,8 +3440,9 @@ local function build_view(state, cx)
 				ui.span("r", "key"),
 				" refresh",
 			}),
-		}),
-	})
+		})
+	end
+	local dock = ui.col({ legend })
 	return {
 		main = ui.node("col", { gap = "md" }, children),
 		dock = dock,
@@ -2517,6 +3542,10 @@ tern.block.define("tmr", {
 			scanning = true,
 			branch_loading = false,
 			error = "",
+			report = nil,
+			show_report = false,
+			branch_picker = nil,
+			operation_running = false,
 		}
 		if saved then
 			if saved.scope == "all" or saved.scope == "current" then
@@ -2544,6 +3573,8 @@ tern.block.define("tmr", {
 			diff_seq = 0,
 			waiters = {},
 			diff_waiters = {},
+			op_waiters = {},
+			last_switch_result = nil,
 			last_active = tern.now(),
 		}
 		blocks[cx.pane] = rec
@@ -2584,8 +3615,21 @@ tern.block.define("tmr", {
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
+		if state.branch_picker then
+			return handle_branch_picker_key(rec, key)
+		end
 		local name = key.name
+		if state.show_report and state.report then
+			if name == "escape" and not state.report.running then
+				state.show_report = false
+				return true
+			end
+			return false
+		end
 		if name == "r" then
+			if state.operation_running then
+				return false
+			end
 			start_discovery(rec)
 			return true
 		elseif name == "w" then
@@ -2660,6 +3704,17 @@ tern.block.define("tmr", {
 			if type(item) ~= "string" then
 				return
 			end
+			if state.branch_picker then
+				if util.starts_with(item, "branch:") then
+					local ref = string.sub(item, 8)
+					state.branch_picker.selected_ref = ref
+					state.branch_picker.switch_error = ""
+					if ev.ev == "activate" then
+						switch_selected_branch(rec)
+					end
+				end
+				return
+			end
 			if item == "all-changes" or item == "branch-changes" then
 				state.focus = "repos"
 				set_selected(rec, item)
@@ -2677,7 +3732,9 @@ tern.block.define("tmr", {
 			if ev.act == "scope" then
 				set_scope(rec, tostring(ev.value or ""))
 			elseif ev.act == "refresh" then
-				start_discovery(rec)
+				if not state.operation_running then
+					start_discovery(rec)
+				end
 			elseif ev.act == "file-scope" then
 				set_file_scope(rec, tostring(ev.value or ""))
 			elseif ev.act == "open-git" then
@@ -2686,6 +3743,47 @@ tern.block.define("tmr", {
 					pcall(function()
 						rec.cx:toast("warning", "TMR", tostring(err or "Select a Git repository first."))
 					end)
+				end
+			elseif ev.act == "op" then
+				local kind = tostring(ev.value or "")
+				if kind == "update" or kind == "rebase" then
+					local started, err = start_operation(rec, kind, nil, nil)
+					if not started then
+						pcall(function()
+							rec.cx:toast("warning", "TMR", tostring(err or "cannot start operation"))
+						end)
+					end
+				end
+			elseif ev.act == "repo-update" or ev.act == "repo-rebase" then
+				local repo = find_selected_repo(state)
+				if repo then
+					local kind = ev.act == "repo-update" and "update" or "rebase"
+					local started, err = start_operation(rec, kind, repo.id, nil)
+					if not started then
+						pcall(function()
+							rec.cx:toast("warning", "TMR", tostring(err or "cannot start operation"))
+						end)
+					end
+				end
+			elseif ev.act == "branches-open" then
+				local repo = find_selected_repo(state)
+				if repo then
+					local opened, err = open_branch_picker(rec, repo.id)
+					if not opened then
+						pcall(function()
+							rec.cx:toast("warning", "TMR", tostring(err or "cannot open branches"))
+						end)
+					end
+				end
+			elseif ev.act == "branch-close" then
+				if state.branch_picker and not state.branch_picker.switching then
+					state.branch_picker = nil
+				end
+			elseif ev.act == "branch-switch" then
+				switch_selected_branch(rec)
+			elseif ev.act == "report-close" then
+				if state.report and not state.report.running then
+					state.show_report = false
 				end
 			end
 		end
@@ -2705,6 +3803,10 @@ tern.block.define("tmr", {
 		if rec then
 			rec.alive = false
 			blocks[state.pane] = nil
+			local key = write_key(state)
+			if active_writes[key] == rec.pane then
+				active_writes[key] = nil
+			end
 			sync_blocks_kv()
 		end
 	end,

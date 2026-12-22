@@ -37,6 +37,13 @@ Commands:
   diff <path>          Select a file and wait for its native diff patch.
   open-file <path>     Open a file in Tern's default file block.
   open-git [<repo>]    Open a Git repository in Tern's native Git block.
+  update [<repo>|all|scope]
+                       Update Git/SVN checkouts and show the report.
+  rebase [<repo>|all|scope]
+                       Rebase Git checkouts and show the report.
+  branches [<repo>]    List local and remote-tracking branches of a Git repo.
+  switch <branch> [<repo>]
+                       Switch to a local branch or track a remote-tracking one.
   ping                 Check that the tern-tmr window half is listening.
 
 Options:
@@ -261,6 +268,35 @@ function buildRequest(positionals, options) {
       }
       if (rest.length === 1) {
         args.push(rest[0]);
+      }
+      break;
+    }
+    case "update":
+    case "rebase": {
+      if (rest.length > 1) {
+        throw new UsageError(`${cmd} takes at most one target (repo, 'all' or 'scope')`);
+      }
+      if (rest.length === 1) {
+        args.push(rest[0]);
+      }
+      break;
+    }
+    case "branches": {
+      if (rest.length > 1) {
+        throw new UsageError("branches takes at most one repository");
+      }
+      if (rest.length === 1) {
+        args.push(rest[0]);
+      }
+      break;
+    }
+    case "switch": {
+      if (rest.length < 1 || rest.length > 2) {
+        throw new UsageError("switch expects a branch and an optional repository");
+      }
+      args.push(rest[0]);
+      if (rest.length === 2) {
+        args.push(rest[1]);
       }
       break;
     }
