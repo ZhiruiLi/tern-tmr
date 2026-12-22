@@ -3128,7 +3128,6 @@ local function build_diff_pane(state, ui)
 	local diff = state.diff
 	local mode = state.diff_mode or "inline"
 	if state.file_selected and diff then
-		local repo = find_repo(state, diff.repo_id or "")
 		local rel = diff.path or ""
 		local directory, filename = string.match(rel, "^(.*/)([^/]+)$")
 		if not filename then
@@ -3145,12 +3144,6 @@ local function build_diff_pane(state, ui)
 			table.insert(head_spans, ui.span("+" .. tostring(diff.added or 0), "success"))
 			table.insert(head_spans, " ")
 			table.insert(head_spans, ui.span("-" .. tostring(diff.removed or 0), "error"))
-		end
-		if repo then
-			table.insert(head_spans, ui.span("  " .. repo.name, "muted"))
-		end
-		if diff.scope == "branch" then
-			table.insert(head_spans, ui.span("  branch", "muted"))
 		end
 		local content = {}
 		if mode == "source" then
@@ -3179,50 +3172,75 @@ local function build_diff_pane(state, ui)
 		else
 			table.insert(content, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
 		end
-		local controls = ui.node("row", {
-			key = "diff-controls",
-			role = "tmr.preview-controls",
+		local title_row = ui.node("row", {
+			key = "diff-title",
+			role = "tmr.preview-title",
+			gap = "sm",
+			align = "center",
+		}, {
+			ui.node("row", {
+				key = "diff-file-icon",
+				role = "tmr.preview-file-icon",
+				align = "center",
+				justify = "center",
+			}, {
+				ui.node("icon", { name = "file" }),
+			}),
+			ui.text(head_spans),
+			ui.node("row", { key = "diff-actions", gap = "xs", align = "center" }, {
+				ui.button(nil, {
+					size = "sm",
+					icon = "file-code",
+					title = "Open file in Tern (Enter)",
+					actions = { click = "open-file" },
+				}),
+				ui.button(nil, {
+					size = "sm",
+					icon = "x",
+					title = "Close preview (x)",
+					actions = { click = "diff-close" },
+				}),
+			}),
+		})
+		local tabs_row = ui.node("row", {
+			key = "diff-tabs-row",
+			role = "tmr.preview-tabs-row",
 			gap = "sm",
 			align = "center",
 			justify = "between",
-			wrap = true,
 		}, {
-			ui.row({
-				ui.button("Inline", {
-					size = "sm",
-					on = mode == "inline",
-					actions = { click = "diff-mode=inline" },
-				}),
-				ui.button("Split", {
-					size = "sm",
-					on = mode == "split",
-					actions = { click = "diff-mode=split" },
-				}),
-				ui.button("Source", {
-					size = "sm",
-					on = mode == "source",
-					actions = { click = "diff-mode=source" },
-				}),
+			ui.node("tabs", {
+				key = "diff-tabs",
+				active = mode == "source" and "preview-source" or "preview-diff",
+				items = {
+					{ id = "preview-diff", label = "Diff" },
+					{ id = "preview-source", label = "Source" },
+				},
 			}),
 			ui.row({
-				ui.button("Open file", {
+				ui.button(nil, {
 					size = "sm",
-					actions = { click = "open-file" },
+					icon = "unified",
+					on = mode == "inline",
+					title = "Inline diff (i)",
+					actions = { click = "diff-mode=inline" },
 				}),
-				ui.button("Close", {
+				ui.button(nil, {
 					size = "sm",
-					title = "Close preview",
-					actions = { click = "diff-close" },
+					icon = "split",
+					on = mode == "split",
+					title = "Split diff (s)",
+					actions = { click = "diff-mode=split" },
 				}),
 			}),
 		})
 		local header = ui.node("col", {
 			key = "diff-header",
 			role = "tmr.preview-header",
-			gap = "xs",
+			gap = "none",
 		}, {
-			ui.text(head_spans),
-			controls,
+			title_row,
+			tabs_row,
 		})
 		local scroll = ui.node("scroll", {
 			key = "diff-scroll",
@@ -3764,6 +3782,17 @@ tern.block.define("tmr", {
 		end
 		rec.cx = cx
 		rec.last_active = tern.now()
+		if ev.ev == "select" then
+			if ev.item == "preview-source" then
+				state.diff_mode = "source"
+				return
+			elseif ev.item == "preview-diff" then
+				if state.diff_mode == "source" then
+					state.diff_mode = "inline"
+				end
+				return
+			end
+		end
 		if ev.ev == "select" or ev.ev == "activate" then
 			local item = ev.item
 			if type(item) ~= "string" then

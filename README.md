@@ -23,16 +23,15 @@ features.
   - Per-repository **Working tree** / **Branch** scope. Branch scope compares
     the branch against the configured `revision` (fetched remote-tracking
     ref) or its upstream, without fetching.
-  - Selecting a file previews it in the right pane with mode buttons:
-    **Inline** (unified diff), **Split** (side-by-side diff) and **Source**
-    (highlighted original file). The preview mirrors Tern's native Git block
-    diff: path/stats header, accent hunk headers, tinted rows and hatched
-    missing sides. **Open file** (or double Enter) still opens the file in
-    Tern's native file block, and **Close** returns the right pane to
-    repository details. The preview scrolls inside its own pane. File paths in
-    the list are selectable text, so clicking one previews its diff instead of
-    leaving the panel. While a preview is open, keys `i` / `s` / `o` switch
-    Inline / Split / Source and `x` closes it.
+  - Selecting a file previews it in the right pane in a surface styled after
+    Tern's native Git block diff: file icon, path and `+N -M` stats, **Diff** /
+    **Source** tabs, inline/split view toggles, accent `@@` hunk headers,
+    tinted rows and hatched missing sides. **Open file** (or Enter) opens the
+    file in Tern's native file block, and the close button returns the right
+    pane to repository details. The preview scrolls inside its own pane. File
+    paths in the list are selectable text, so clicking one previews its diff
+    instead of leaving the panel. While a preview is open, keys `i` / `s` / `o`
+    switch Inline / Split / Source and `x` closes it.
   - **Git block** / `open-git` / `close-git` / `toggle-git`: links Tern's native
     Git block to the TMR panel instead of opening independent panes. Clicking the
     button reuses or focuses the linked block, switches to **Close Git block**
