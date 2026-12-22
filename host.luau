@@ -3071,11 +3071,6 @@ local function build_files_pane(state, ui, entries)
 					on = state.file_scope == "branch",
 					actions = { click = "file-scope=branch" },
 				}),
-				ui.button("Branches...", {
-					size = "sm",
-					disabled = state.scanning == true or state.operation_running == true,
-					actions = { click = "branches-open" },
-				}),
 			}
 		else
 			subtitle = repo.revision_display or ""
@@ -3205,11 +3200,6 @@ local function build_repo_detail_card(state, repo, ui)
 				busy = state.git_pending == true,
 				disabled = state.git_pending == true,
 				actions = { click = "open-git" },
-			}),
-			ui.button("Branches...", {
-				size = "sm",
-				disabled = busy or (repo.error and repo.error ~= "" and true or false),
-				actions = { click = "branches-open" },
 			}),
 			ui.button("Update", {
 				size = "sm",
@@ -4080,22 +4070,6 @@ tern.block.define("tmr", {
 						end)
 					end
 				end
-			elseif ev.act == "branches-open" then
-				local repo = find_selected_repo(state)
-				if repo then
-					local opened, err = open_branch_picker(rec, repo.id)
-					if not opened then
-						pcall(function()
-							rec.cx:toast("warning", "TMR", tostring(err or "cannot open branches"))
-						end)
-					end
-				end
-			elseif ev.act == "branch-close" then
-				if state.branch_picker and not state.branch_picker.switching then
-					state.branch_picker = nil
-				end
-			elseif ev.act == "branch-switch" then
-				switch_selected_branch(rec)
 			elseif ev.act == "report-close" then
 				if state.report and not state.report.running then
 					state.show_report = false

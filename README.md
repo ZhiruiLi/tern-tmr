@@ -5,7 +5,7 @@ Tern counterpart of the `tmr` mod in [herdr-tmr](https://github.com/ZhiruiLi/her
 focused on TMR itself: files are opened and diffs are shown with Tern's native
 features.
 
-## Status (M2 update / rebase / branches, linked Git block)
+## Status (update / rebase, linked Git block)
 
 - Tern block `tmr` (kind `tern-tmr.tmr`): finds the nearest `tmr.yml` upward
   from the launch directory and shows the repositories (TMR mode). Without a
@@ -45,14 +45,16 @@ features.
     updates, other branches fetch the configured branch and rebase onto it
     (or onto their own upstream without a manifest), dirty/detached checkouts
     skipped, conflicts stop with continue/abort guidance.
-  - **Branches...**: filter and select local or remote-tracking branches;
-    switching a remote-tracking branch creates its local tracking branch.
+  - Interactive history, branch switching and commit inspection are handled by
+    the linked native **Git block** (graph, branches, commit details and diffs);
+    the full-area TMR branch picker was removed because it duplicated that UI.
+    `tmr branches` / `tmr switch` remain for scripts.
   - Results are shown in an in-panel report with each repository's state and
     detail.
 - `tmr` CLI for scripted control through JSON request/response queues in the
   Tern plugin data directory.
 
-Planned: history handoff and polish.
+Planned: interaction polish and edge cases.
 
 ## Install (development)
 
