@@ -37,6 +37,7 @@ Commands:
   mode inline|split|source
                        Switch the file preview between inline diff, split diff and
                        the original file source.
+  close-preview        Close the file preview and return to repository details.
   diff <path>          Select a file and wait for its native diff patch.
   open-file <path>     Open a file in Tern's default file block.
   open-git [<repo>]    Open or focus the Git block linked to the TMR panel.
@@ -258,6 +259,12 @@ function buildRequest(positionals, options) {
         throw new UsageError("mode expects 'inline', 'split' or 'source'");
       }
       args.push(rest[0]);
+      break;
+    }
+    case "close-preview": {
+      if (rest.length > 0) {
+        throw new UsageError("close-preview takes no arguments");
+      }
       break;
     }
     case "diff": {

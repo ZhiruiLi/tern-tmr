@@ -2692,6 +2692,12 @@ local function dispatch(rec, cmd, args, ev)
 		end
 		request_render(rec)
 		return make_snapshot(state, false)
+	elseif cmd == "close-preview" then
+		state.file_selected = nil
+		state.diff = nil
+		rec.diff_seq = rec.diff_seq + 1
+		request_render(rec)
+		return make_snapshot(state, false)
 	elseif cmd == "select" then
 		local ok, err = set_selected(rec, tostring(args[1] or ""))
 		if not ok then
@@ -3266,6 +3272,11 @@ local function build_diff_pane(state, ui)
 					size = "sm",
 					actions = { click = "open-file" },
 				}),
+				ui.button("Close", {
+					size = "sm",
+					title = "Close preview",
+					actions = { click = "diff-close" },
+				}),
 			}),
 		}
 		if mode == "source" then
@@ -3298,9 +3309,25 @@ local function build_diff_pane(state, ui)
 		else
 			table.insert(body, ui.text({ ui.span(diff.note ~= "" and diff.note or "No changes.", "muted") }))
 		end
-		return ui.col({
-			ui.card(head_spans, body, { meta = table.concat(meta_parts, " / ") }),
+		local scroll = ui.node("scroll", {
+			key = "diff-scroll",
+			role = "tmr.preview-scroll",
+			grow = 1,
+			min = { h = 0 },
+			variant = "bar",
+			bar = "auto",
+		}, body)
+		local card = ui.card(head_spans, { scroll }, {
+			meta = table.concat(meta_parts, " / "),
+			role = "tmr.preview-card",
 		})
+		return ui.node("col", {
+			key = "diff-pane",
+			role = "tmr.preview-pane",
+			grow = 1,
+			min = { h = 0 },
+			gap = "sm",
+		}, { card })
 	end
 
 	if state.mode == "tmr" and (state.selected == "all-changes" or state.selected == "branch-changes") then
@@ -3660,6 +3687,7 @@ local function build_view(state, cx)
 		local diff_pane = build_diff_pane(state, ui)
 		table.insert(children, ui.node("split", {
 			key = "body",
+			role = "tmr.body",
 			grow = 1,
 			sizes = { 0.24, 0.36, 0.40 },
 			min = { "18ch", "24ch", "28ch" },
@@ -4016,6 +4044,10 @@ tern.block.define("tmr", {
 				if DIFF_MODES[mode] then
 					state.diff_mode = mode
 				end
+			elseif ev.act == "diff-close" then
+				state.file_selected = nil
+				state.diff = nil
+				rec.diff_seq = rec.diff_seq + 1
 			elseif ev.act == "open-file" then
 				local entry = state.file_selected and find_entry_by_row(state, state.file_selected) or nil
 				if entry then

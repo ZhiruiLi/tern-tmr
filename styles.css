@@ -1,0 +1,31 @@
+/* Keep the TMR block within its pane and give the preview its own scroll area. */
+.sf-region.sf-main [data-role="tmr.body"] {
+	flex: 1 1 0;
+	min-height: 0;
+}
+
+.sf-region.sf-main [data-role="tmr.preview-pane"] {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 0;
+	min-height: 0;
+}
+
+.sf-region.sf-main [data-role="tmr.preview-card"] {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 0;
+	min-height: 0;
+}
+
+.sf-region.sf-main [data-role="tmr.preview-card"] > .sf-card-body {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 0;
+	min-height: 0;
+}
+
+.sf-region.sf-main [data-role="tmr.preview-scroll"] {
+	flex: 1 1 0;
+	min-height: 0;
+}

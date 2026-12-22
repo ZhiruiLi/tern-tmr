@@ -6,6 +6,7 @@ description = "TMR multi-repo workspace panel for Tern."
 icon = "branch"
 host = "host.luau"
 window = "window.luau"
+styles = ["styles.css"]
 
 [[blocks]]
 id = "tmr"
