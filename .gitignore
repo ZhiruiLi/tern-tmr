@@ -1,0 +1,4 @@
+tern.d.luau
+.luau-lsp/
+node_modules/
+*.tmp

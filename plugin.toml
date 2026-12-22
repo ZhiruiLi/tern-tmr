@@ -1,0 +1,13 @@
+schema = 1
+id = "tern-tmr"
+name = "Tern TMR"
+version = "0.1.0"
+description = "TMR multi-repo workspace panel for Tern."
+icon = "branch"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "tmr"
+title = "TMR"
+icon = "branch"
