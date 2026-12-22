@@ -29,7 +29,8 @@ features.
     file in Tern's native file block, and **Close** returns the right pane to
     repository details. The preview scrolls inside its own pane. File paths in
     the list are selectable text, so clicking one previews its diff instead of
-    leaving the panel.
+    leaving the panel. While a preview is open, keys `i` / `s` / `o` switch
+    Inline / Split / Source and `x` closes it.
   - **Git block** / `open-git` / `close-git` / `toggle-git`: links Tern's native
     Git block to the TMR panel instead of opening independent panes. Clicking the
     button reuses or focuses the linked block, switches to **Close Git block**

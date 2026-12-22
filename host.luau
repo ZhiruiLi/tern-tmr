@@ -360,28 +360,6 @@ local function make_snapshot(state, with_patch)
 		}
 	end
 
-	local picker_info = nil
-	if state.branch_picker then
-		local picker = state.branch_picker
-		local selected_branch = nil
-		for _, branch in ipairs(picker.branches or {}) do
-			if branch.ref == picker.selected_ref then
-				selected_branch = branch.name
-				break
-			end
-		end
-		picker_info = {
-			repo_id = picker.repo_id or "",
-			loading = picker.loading == true,
-			error = picker.error or "",
-			switching = picker.switching == true,
-			switch_error = picker.switch_error or "",
-			query = picker.query or "",
-			selected = selected_branch,
-			branch_count = picker.branches and #picker.branches or 0,
-		}
-	end
-
 	local selected_repo = nil
 	if state.selected ~= "all-changes" and state.selected ~= "branch-changes" then
 		local repo = find_repo(state, state.selected)
@@ -431,7 +409,6 @@ local function make_snapshot(state, with_patch)
 		operation_running = state.operation_running == true,
 		show_report = state.show_report == true,
 		report = report_info,
-		branch_picker = picker_info,
 		git = git_info,
 	}
 end
@@ -2292,7 +2269,6 @@ local function start_operation(rec, kind, target, ev)
 	}
 	state.report = report
 	state.show_report = true
-	state.branch_picker = nil
 	state.operation_running = true
 	active_writes[key] = rec.pane
 	if ev then
@@ -2358,78 +2334,6 @@ local function start_operation(rec, kind, target, ev)
 	return true
 end
 
-local function picker_matches(picker)
-	local query = string.lower(util.trim(picker.query or ""))
-	local out = {}
-	for _, branch in ipairs(picker.branches or {}) do
-		if query == "" or string.find(string.lower(branch.name or ""), query, 1, true) then
-			table.insert(out, branch)
-		end
-	end
-	return out
-end
-
-local function picker_selected_branch(picker)
-	for _, branch in ipairs(picker.branches or {}) do
-		if branch.ref == picker.selected_ref then
-			return branch
-		end
-	end
-	return nil
-end
-
-local function ensure_picker_selection(picker)
-	if picker.selected_ref and picker_selected_branch(picker) then
-		local matches = picker_matches(picker)
-		for _, branch in ipairs(matches) do
-			if branch.ref == picker.selected_ref then
-				return
-			end
-		end
-	end
-	picker.selected_ref = nil
-	for _, branch in ipairs(picker_matches(picker)) do
-		if not branch.current then
-			picker.selected_ref = branch.ref
-			return
-		end
-	end
-end
-
-local function move_branch_selection(picker, delta)
-	local matches = picker_matches(picker)
-	if #matches == 0 then
-		return false
-	end
-	local current = 0
-	for i, branch in ipairs(matches) do
-		if branch.ref == picker.selected_ref then
-			current = i
-			break
-		end
-	end
-	local step = delta > 0 and 1 or -1
-	local index = current
-	while true do
-		if index == 0 then
-			index = delta > 0 and 1 or #matches
-		else
-			index = index + step
-		end
-		if index < 1 or index > #matches then
-			return false
-		end
-		if not matches[index].current then
-			break
-		end
-	end
-	if matches[index].ref == picker.selected_ref then
-		return false
-	end
-	picker.selected_ref = matches[index].ref
-	return true
-end
-
 local function fetch_branches_async(rec, repo, cb)
 	spawn_coroutine(function(run_co)
 		local ok, result = pcall(ops.git_branches, run_co, repo)
@@ -2442,53 +2346,6 @@ local function fetch_branches_async(rec, repo, cb)
 			cb(false, tostring(err))
 		end
 	end)
-end
-
-local function open_branch_picker(rec, repo_id)
-	local state = rec.state
-	if state.scanning then
-		return false, "workspace is still loading"
-	end
-	if state.operation_running then
-		return false, "workspace is busy"
-	end
-	local repo = find_repo(state, repo_id)
-	if not repo then
-		return false, "unknown repository: " .. tostring(repo_id)
-	end
-	if repo.kind ~= "git" then
-		return false, "Branches need a Git checkout"
-	end
-	if repo.error and repo.error ~= "" then
-		return false, repo.error
-	end
-	local picker = {
-		repo_id = repo.id,
-		loading = true,
-		error = "",
-		branches = {},
-		query = "",
-		selected_ref = nil,
-		switching = false,
-		switch_error = "",
-	}
-	state.branch_picker = picker
-	state.show_report = false
-	request_render(rec)
-	fetch_branches_async(rec, repo, function(ok, result)
-		if not rec.alive or state.branch_picker ~= picker then
-			return
-		end
-		picker.loading = false
-		if ok then
-			picker.branches = result or {}
-			ensure_picker_selection(picker)
-		else
-			picker.error = tostring(result)
-		end
-		request_render(rec)
-	end)
-	return true
 end
 
 local function perform_switch(rec, repo, branch, ev)
@@ -2509,11 +2366,6 @@ local function perform_switch(rec, repo, branch, ev)
 	state.operation_running = true
 	active_writes[key] = rec.pane
 	rec.last_switch_result = nil
-	local picker = state.branch_picker
-	if picker and picker.repo_id == repo.id then
-		picker.switching = true
-		picker.switch_error = ""
-	end
 	if ev then
 		table.insert(rec.op_waiters, { ev = ev, kind = "switch" })
 	end
@@ -2541,7 +2393,6 @@ local function perform_switch(rec, repo, branch, ev)
 			ref = branch.ref or "",
 		}
 		if ok then
-			state.branch_picker = nil
 			state.selected = repo.id
 			state.file_selected = nil
 			state.diff = nil
@@ -2549,11 +2400,6 @@ local function perform_switch(rec, repo, branch, ev)
 			request_render(rec)
 			start_scan(rec)
 		else
-			local error_text = tostring(result)
-			if picker and state.branch_picker == picker then
-				picker.switching = false
-				picker.switch_error = error_text
-			end
 			request_render(rec)
 			resolve_waiters(rec)
 		end
@@ -2572,51 +2418,10 @@ local function perform_switch(rec, repo, branch, ev)
 			name = display_name,
 			ref = branch.ref or "",
 		}
-		if picker and state.branch_picker == picker then
-			picker.switching = false
-			picker.switch_error = tostring(err)
-		end
 		request_render(rec)
 		resolve_waiters(rec)
 	end)
 	return true
-end
-
-local function switch_selected_branch(rec)
-	local state = rec.state
-	local picker = state.branch_picker
-	if not picker then
-		return false
-	end
-	if picker.loading or picker.switching then
-		return false
-	end
-	local branch = picker_selected_branch(picker)
-	if not branch then
-		picker.switch_error = "Select a branch first."
-		request_render(rec)
-		return false
-	end
-	if branch.current then
-		return false
-	end
-	local repo = find_repo(state, picker.repo_id)
-	if not repo then
-		picker.switch_error = "The repository is gone."
-		request_render(rec)
-		return false
-	end
-	if repo.error and repo.error ~= "" then
-		picker.switch_error = repo.error
-		request_render(rec)
-		return false
-	end
-	local ok, err = perform_switch(rec, repo, branch, nil)
-	if not ok then
-		picker.switch_error = err or "could not switch branch"
-		request_render(rec)
-	end
-	return ok == true
 end
 
 local function find_branch_in_list(branches, wanted)
@@ -3421,164 +3226,6 @@ local function build_report_pane(state, ui)
 	return ui.node("col", { key = "report-pane", grow = 1, gap = "sm" }, children)
 end
 
-local function build_branch_picker_pane(state, ui)
-	local picker = state.branch_picker
-	local repo = find_repo(state, picker.repo_id or "")
-	local repo_name = repo and repo.name or tostring(picker.repo_id or "")
-	local matches = picker_matches(picker)
-	local header = ui.node("row", {
-		key = "branches-head",
-		gap = "sm",
-		align = "center",
-		justify = "between",
-	}, {
-		ui.text({ ui.span("Branches", "strong"), ui.span("  " .. repo_name, "muted") }),
-		ui.button("Close", {
-			size = "sm",
-			disabled = picker.switching == true,
-			actions = { click = "branch-close" },
-		}),
-	})
-
-	local filter_text
-	if picker.query and picker.query ~= "" then
-		filter_text = ui.text({ ui.span("Filter: ", "muted"), ui.span(picker.query, "mono") })
-	else
-		filter_text = ui.text({ ui.span("Type to filter; Up/Down select; Enter switches; Esc closes.", "muted") })
-	end
-
-	local rows = {}
-	for _, branch in ipairs(matches) do
-		local kind_label = branch.current and "Current" or (branch.remote and "Remote-tracking" or "Local")
-		local tone = branch.current and "accent" or "muted"
-		local name_cell = branch.current and { ui.span(branch.name, "strong") } or branch.name
-		table.insert(rows, {
-			id = "branch:" .. tostring(branch.ref or branch.name),
-			cells = {
-				name_cell,
-				{ ui.span(kind_label, tone) },
-			},
-			disabled = picker.switching == true,
-			title = branch.ref or branch.name,
-		})
-	end
-	local selected_row = picker.selected_ref and ("branch:" .. picker.selected_ref) or nil
-	local table_node = ui.table({
-		{ id = "name", head = "Branch", grow = 1, truncate = "middle" },
-		{ id = "kind", head = "Kind", priority = 1 },
-	}, rows, {
-		selectable = true,
-		selected = selected_row,
-		empty = picker.loading and "Reading branches..."
-			or ((picker.error and picker.error ~= "") and picker.error or "No matching branches."),
-	})
-
-	local selected_branch = picker_selected_branch(picker)
-	local footer_left = selected_branch
-		and ui.text({ ui.span(selected_branch.name, "mono") })
-		or ui.text({ ui.span("Select a branch", "muted") })
-	local switch_label = picker.switching and "Switching..."
-		or (selected_branch and selected_branch.remote and "Track and switch" or "Switch")
-	local switch_disabled = picker.loading == true
-		or picker.switching == true
-		or not selected_branch
-		or selected_branch.current == true
-		or state.scanning == true
-		or state.operation_running == true
-	local footer = ui.node("row", {
-		key = "branches-foot",
-		gap = "sm",
-		align = "center",
-		justify = "between",
-	}, {
-		footer_left,
-		ui.button(switch_label, {
-			size = "sm",
-			busy = picker.switching == true,
-			disabled = switch_disabled,
-			actions = { click = "branch-switch" },
-		}),
-	})
-
-	local children = { header, filter_text }
-	if picker.error and picker.error ~= "" then
-		table.insert(children, ui.text({ ui.span(picker.error, "error") }))
-	end
-	local scroll = ui.node("scroll", { key = "branches-scroll", grow = 1 }, { table_node })
-	table.insert(children, scroll)
-	if picker.switch_error and picker.switch_error ~= "" then
-		table.insert(children, ui.text({ ui.span(picker.switch_error, "error") }))
-	end
-	table.insert(children, footer)
-	return ui.node("col", { key = "branch-picker", grow = 1, gap = "sm" }, children)
-end
-
-local function handle_branch_picker_key(rec, key)
-	local state = rec.state
-	local picker = state.branch_picker
-	if not picker then
-		return false
-	end
-	local name = key.name
-	if name == "escape" then
-		if picker.switching then
-			return false
-		end
-		state.branch_picker = nil
-		return true
-	elseif name == "up" then
-		if picker.switching then
-			return false
-		end
-		if move_branch_selection(picker, -1) then
-			picker.switch_error = ""
-			return true
-		end
-		return false
-	elseif name == "down" then
-		if picker.switching then
-			return false
-		end
-		if move_branch_selection(picker, 1) then
-			picker.switch_error = ""
-			return true
-		end
-		return false
-	elseif name == "enter" then
-		return switch_selected_branch(rec)
-	elseif name == "backspace" then
-		if picker.switching then
-			return false
-		end
-		local query = picker.query or ""
-		if query == "" then
-			return false
-		end
-		local index = #query
-		while index > 1 do
-			local byte = string.byte(query, index)
-			if byte and byte >= 128 and byte < 192 then
-				index = index - 1
-			else
-				break
-			end
-		end
-		picker.query = string.sub(query, 1, index - 1)
-		picker.switch_error = ""
-		ensure_picker_selection(picker)
-		return true
-	elseif key.text and #key.text > 0 and not key.ctrl and not key.alt and not key.meta then
-		if picker.switching then
-			return false
-		end
-		picker.query = (picker.query or "") .. key.text
-		picker.switch_error = ""
-		ensure_picker_selection(picker)
-		return true
-	end
-	return false
-end
-
 local function build_view(state, cx)
 	local ui = tern.ui
 	local children = {}
@@ -3667,8 +3314,6 @@ local function build_view(state, cx)
 		}))
 	elseif state.show_report and state.report then
 		table.insert(children, build_report_pane(state, ui))
-	elseif state.branch_picker then
-		table.insert(children, build_branch_picker_pane(state, ui))
 	else
 		local entries = displayed_entries(state)
 		local sidebar = build_sidebar(state, ui)
@@ -3688,20 +3333,7 @@ local function build_view(state, cx)
 	end
 
 	local legend
-	if state.branch_picker then
-		legend = ui.row({
-			ui.text({
-				ui.span("type", "key"),
-				" filter   ",
-				ui.span("up/down", "key"),
-				" select   ",
-				ui.span("enter", "key"),
-				" switch   ",
-				ui.span("esc", "key"),
-				" close",
-			}),
-		})
-	elseif state.show_report and state.report then
+	if state.show_report and state.report then
 		legend = ui.row({
 			ui.text({
 				ui.span("esc", "key"),
@@ -3709,21 +3341,29 @@ local function build_view(state, cx)
 			}),
 		})
 	else
+		local legend_spans = {
+			ui.span("j/k", "key"),
+			" select   ",
+			ui.span("tab", "key"),
+			" files   ",
+			ui.span("w", "key"),
+			" working   ",
+			ui.span("b", "key"),
+			" branch   ",
+			ui.span("enter", "key"),
+			" open   ",
+			ui.span("r", "key"),
+			" refresh",
+		}
+		if state.file_selected then
+			table.insert(legend_spans, "   ")
+			table.insert(legend_spans, ui.span("i/s/o", "key"))
+			table.insert(legend_spans, " view   ")
+			table.insert(legend_spans, ui.span("x", "key"))
+			table.insert(legend_spans, " close")
+		end
 		legend = ui.row({
-			ui.text({
-				ui.span("j/k", "key"),
-				" select   ",
-				ui.span("tab", "key"),
-				" files   ",
-				ui.span("w", "key"),
-				" working   ",
-				ui.span("b", "key"),
-				" branch   ",
-				ui.span("enter", "key"),
-				" open   ",
-				ui.span("r", "key"),
-				" refresh",
-			}),
+			ui.text(legend_spans),
 		})
 	end
 	local dock = ui.col({ legend })
@@ -3828,7 +3468,6 @@ tern.block.define("tmr", {
 			error = "",
 			report = nil,
 			show_report = false,
-			branch_picker = nil,
 			operation_running = false,
 			git_open = false,
 			git_pane = nil,
@@ -3912,9 +3551,6 @@ tern.block.define("tmr", {
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
-		if state.branch_picker then
-			return handle_branch_picker_key(rec, key)
-		end
 		local name = key.name
 		if state.show_report and state.report then
 			if name == "escape" and not state.report.running then
@@ -3922,6 +3558,23 @@ tern.block.define("tmr", {
 				return true
 			end
 			return false
+		end
+		if state.file_selected then
+			if name == "i" then
+				state.diff_mode = "inline"
+				return true
+			elseif name == "s" then
+				state.diff_mode = "split"
+				return true
+			elseif name == "o" then
+				state.diff_mode = "source"
+				return true
+			elseif name == "x" then
+				state.file_selected = nil
+				state.diff = nil
+				rec.diff_seq = rec.diff_seq + 1
+				return true
+			end
 		end
 		if name == "r" then
 			if state.operation_running then
@@ -3993,17 +3646,6 @@ tern.block.define("tmr", {
 		if ev.ev == "select" or ev.ev == "activate" then
 			local item = ev.item
 			if type(item) ~= "string" then
-				return
-			end
-			if state.branch_picker then
-				if util.starts_with(item, "branch:") then
-					local ref = string.sub(item, 8)
-					state.branch_picker.selected_ref = ref
-					state.branch_picker.switch_error = ""
-					if ev.ev == "activate" then
-						switch_selected_branch(rec)
-					end
-				end
 				return
 			end
 			if item == "all-changes" or item == "branch-changes" then
