@@ -1,9 +1,9 @@
 # tern-tmr
 
-TMR multi-repo workspace panel for [Tern](https://tern.stencil.so). It is the
-Tern counterpart of the `tmr` mod in [herdr-tmr](https://github.com/ZhiruiLi/herdr-tmr),
-focused on TMR itself: files are opened and diffs are shown with Tern's native
-features.
+English | [简体中文](README.zh-CN.md)
+
+TMR multi-repo workspace panel for [Tern](https://tern.stencil.so), focused on
+TMR itself: files are opened and diffs are shown with Tern's native features.
 
 ## Status (update / rebase, linked Git block)
 
